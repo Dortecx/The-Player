@@ -8,6 +8,10 @@ const SESSION_STORE_NAME = 'sessions';
 const RECENT_ACTIVE_STORE_NAME = 'recentActive';
 const SAVE_INTERVAL_MS = 5000;
 const WATCHED_THRESHOLD = 0.9;
+const HLS_RECOVERY_MAX_ATTEMPTS = 2;
+const HLS_RECOVERY_DELAY_MS = 750;
+const SHARED_PLAYBACK_STALL_MS = 12_000;
+const SSE_LIVENESS_TIMEOUT_MS = 45_000;
 
 const COPY = {
   en: {
@@ -68,6 +72,11 @@ const COPY = {
     audioTrackOriginal: 'Default embedded audio',
     subtitleTrackLabel: 'Subtitles',
     subtitleTrackOff: 'Off',
+    subtitleOcrText: 'OCR to text',
+    renditionLabel: 'Compatibility video',
+    renditionSource: 'Original resolution',
+    renditionQhd: 'QHD 1440p (2560×1440)',
+    hlsOcrFailed: 'The OCR subtitles could not be prepared. Choose a different subtitle track.',
     trackSelectionHostHelp: 'Choose tracks, then apply them for everyone. Applying reloads playback and resumes approximately.',
     trackSelectionLocalHelp: 'This local managed session stays on this computer and cannot be shared.',
     trackSelectionGuestHelp: 'The host chose the shared embedded tracks.',
@@ -161,6 +170,11 @@ const COPY = {
     audioTrackOriginal: 'Audio interno predeterminado',
     subtitleTrackLabel: 'Subtítulos',
     subtitleTrackOff: 'Desactivados',
+    subtitleOcrText: 'OCR a texto',
+    renditionLabel: 'Video compatible',
+    renditionSource: 'Resolución original',
+    renditionQhd: 'QHD 1440p (2560×1440)',
+    hlsOcrFailed: 'No se pudieron preparar los subtítulos OCR. Elegí otra pista de subtítulos.',
     trackSelectionHostHelp: 'Elegí las pistas y aplicalas para todas las personas. Al aplicar se recarga y se reanuda aproximadamente.',
     trackSelectionLocalHelp: 'Esta sesión local administrada queda en esta computadora y no se puede compartir.',
     trackSelectionGuestHelp: 'El host eligió las pistas internas compartidas.',
@@ -260,6 +274,11 @@ const state = {
     lastSequence: -1,
     libraryRefreshPromise: null,
     roomRecoveryTimer: null,
+    sseLivenessTimer: null,
+    lastSseActivityAt: 0,
+    playbackWatchdogTimer: null,
+    playbackWatchdogPosition: null,
+    playbackWatchdogAt: 0,
     roomUrl: null,
     session: null,
     localUploadResume: null,
@@ -275,6 +294,8 @@ const state = {
     playbackIntent: null,
     playbackCommandInFlight: false,
     playbackRetryTimer: null,
+    scheduledStartTimer: null,
+    scheduledStartSequence: null,
     clockOffsetMs: null,
     clockRoundTripMs: Infinity,
     lastDriftCheckAt: 0,
@@ -298,7 +319,10 @@ const state = {
       oneAheadKey: null,
       seenOneAheadMediaIds: new Set(),
       subtitleOverlayCleanup: null,
-      loadId: 0
+      loadId: 0,
+      recoveryAttempts: 0,
+      recoveryTimer: null,
+      forceReload: false
     }
   }
 };
@@ -342,6 +366,7 @@ const elements = {
   gestureFeedbackText: document.querySelector('#gestureFeedback .gesture-feedback-text'),
   gestureFeedbackLive: document.querySelector('#gestureFeedback .gesture-feedback-live'),
   remoteAudioPrompt: document.querySelector('#remoteAudioPrompt'),
+  renditionSelect: null,
   trackControls: document.querySelector('#trackControls'),
   audioTrackSelect: document.querySelector('#audioTrackSelect'),
   subtitleTrackSelect: document.querySelector('#subtitleTrackSelect'),
@@ -1400,6 +1425,11 @@ function beginSeekInteraction(event) {
   }
 }
 
+function focusPlayerAfterPointerSeek(event) {
+  if (event?.type !== 'pointerup') return;
+  elements.videoFrame?.focus({ preventScroll: true });
+}
+
 function endSeekInteraction(event) {
   state.videoSeekInteractionActive = false;
   if (typeof event?.pointerId === 'number' && typeof elements.videoSeekRange.releasePointerCapture === 'function') {
@@ -1409,6 +1439,7 @@ function endSeekInteraction(event) {
       // The browser may have already released pointer capture.
     }
   }
+  focusPlayerAfterPointerSeek(event);
   showVideoControls({ temporary: true });
 }
 
@@ -1786,14 +1817,65 @@ function updateSharedClockOffset(roomState, startedAt, receivedAt) {
 
 function roomPlaybackPosition(roomState, clockOffsetMs = 0, now = Date.now()) {
   if (!roomState || !Number.isFinite(roomState.position) || !roomState.playing) return roomState?.position || 0;
-  const updatedAt = Number(roomState.updatedAt || roomState.serverTime || now + clockOffsetMs);
-  return Math.max(0, roomState.position + ((now + clockOffsetMs - updatedAt) / 1000));
+  const startAt = Number(roomState.startAt);
+  if (!Number.isFinite(startAt)) return roomState.position;
+  return Math.max(0, roomState.position + Math.max(0, (now + clockOffsetMs - startAt) / 1000));
 }
 
-function sharedDriftCorrection(driftSeconds) {
-  if (Math.abs(driftSeconds) < 0.12) return { kind: 'none', rate: 1 };
-  if (Math.abs(driftSeconds) < 0.5) return { kind: 'rate', rate: driftSeconds > 0 ? 1.03 : 0.97 };
-  return { kind: 'seek', rate: 1 };
+function shouldPreserveLocalPlaybackPosition(roomState, previousRoomState, sourceChanged) {
+  return !sourceChanged && Boolean(previousRoomState)
+    && previousRoomState.mediaId === roomState.mediaId
+    && previousRoomState.playing !== roomState.playing;
+}
+
+function sharedDriftCorrection(driftSeconds, currentRate = 1) {
+  if (currentRate > 1 && driftSeconds > 0.08) return { kind: 'rate', rate: 1.03 };
+  if (driftSeconds >= 0.16) return { kind: 'rate', rate: 1.03 };
+  return { kind: 'none', rate: 1 };
+}
+
+function sharedPlaybackDiagnostic(kind, sequence, detail = '') {
+  const safeSequence = Number.isSafeInteger(sequence) ? sequence : -1;
+  console.debug(`[shared-playback] sequence=${safeSequence} ${kind}${detail ? ` ${detail}` : ''}`);
+}
+
+function cancelScheduledSharedStart() {
+  if (state.shared.scheduledStartTimer) window.clearTimeout(state.shared.scheduledStartTimer);
+  state.shared.scheduledStartTimer = null;
+  state.shared.scheduledStartSequence = null;
+}
+
+function sharedStartIsScheduled(roomState = state.shared.roomState, now = Date.now()) {
+  return Boolean(roomState?.playing && Number.isFinite(roomState.startAt)
+    && now + (state.shared.clockOffsetMs || 0) < roomState.startAt);
+}
+
+function scheduleSharedRemoteStart(roomState, isCurrentApplication) {
+  cancelScheduledSharedStart();
+  if (!roomState?.playing || !Number.isFinite(roomState.startAt)) return void playSharedRemoteMedia(isCurrentApplication);
+  const sequence = roomState.sequence;
+  const delay = Math.max(0, roomState.startAt - (Date.now() + (state.shared.clockOffsetMs || 0)));
+  const start = () => {
+    state.shared.scheduledStartTimer = null;
+    if (!isCurrentApplication() || state.shared.roomState?.sequence !== sequence || !state.shared.desiredPlaying) return;
+    sharedPlaybackDiagnostic('scheduled-start', sequence, 'play');
+    void playSharedRemoteMedia(isCurrentApplication);
+  };
+  state.shared.scheduledStartSequence = sequence;
+  sharedPlaybackDiagnostic('scheduled-start', sequence, delay > 0 ? 'waiting' : 'due');
+  if (delay > 0) state.shared.scheduledStartTimer = window.setTimeout(start, delay);
+  else start();
+}
+
+function prepareScheduledSharedSeek(roomState, previousRoomState, sourceChanged, syncPosition) {
+  const scheduledSeek = !sourceChanged && previousRoomState?.playing && roomState?.playing
+    && previousRoomState.position !== roomState.position && sharedStartIsScheduled(roomState);
+  if (!scheduledSeek) return false;
+  cancelScheduledSharedStart();
+  setSharedDriftPlaybackRate(1);
+  try { elements.video.pause(); } catch { /* The scheduled start remains authoritative. */ }
+  syncPosition();
+  return true;
 }
 
 function setSharedDriftPlaybackRate(rate) {
@@ -1809,14 +1891,10 @@ function reconcileSharedPlaybackDrift() {
   if (now - state.shared.lastDriftCheckAt < 1_000) return;
   state.shared.lastDriftCheckAt = now;
   const expected = roomPlaybackPosition(roomState, state.shared.clockOffsetMs || 0, now);
-  const correction = sharedDriftCorrection(expected - elements.video.currentTime);
+  if (sharedStartIsScheduled(roomState, now)) return;
+  const correction = sharedDriftCorrection(expected - elements.video.currentTime, state.shared.driftPlaybackRate);
   setSharedDriftPlaybackRate(correction.rate);
-  if (correction.kind !== 'seek') return;
-  try {
-    elements.video.currentTime = Number.isFinite(elements.video.duration) && elements.video.duration > 0
-      ? clamp(expected, 0, elements.video.duration)
-      : expected;
-  } catch { /* A transient source switch will be reconciled by its next room state. */ }
+  sharedPlaybackDiagnostic('drift', roomState.sequence, correction.rate === 1 ? 'steady' : `rate=${correction.rate}`);
 }
 
 async function sharedRequest(path, options = {}) {
@@ -1932,12 +2010,20 @@ function leaveSharedMode(message) {
   setRemoteAudioPrompt(false);
   if (state.shared.playbackRetryTimer) window.clearTimeout(state.shared.playbackRetryTimer);
   state.shared.playbackRetryTimer = null;
+  cancelScheduledSharedStart();
   state.shared.libraryRefreshPromise = null;
   state.shared.roomUrl = null;
   state.shared.session = null;
   state.shared.localUploadResume = null;
   if (state.shared.roomRecoveryTimer) window.clearTimeout(state.shared.roomRecoveryTimer);
   state.shared.roomRecoveryTimer = null;
+  if (state.shared.sseLivenessTimer) window.clearTimeout(state.shared.sseLivenessTimer);
+  state.shared.sseLivenessTimer = null;
+  if (state.shared.playbackWatchdogTimer) window.clearInterval(state.shared.playbackWatchdogTimer);
+  state.shared.playbackWatchdogTimer = null;
+  if (state.shared.hls.recoveryTimer) window.clearTimeout(state.shared.hls.recoveryTimer);
+  state.shared.hls.recoveryTimer = null;
+  state.shared.hls.recoveryAttempts = 0;
   void reconcileWakeLock();
   updateRoomShare();
   if (message) updateStatus(message);
@@ -2024,8 +2110,15 @@ function sharedHlsSubtitleUrl(mediaId) {
   return roomUrl(`/hls/${encodeURIComponent(mediaId)}/subtitles.vtt`);
 }
 
-function trackSelectionKey(mediaId, selection) {
-  return `${mediaId || ''}:${selection?.audioTrackIndex ?? ''}:${selection?.subtitleTrackIndex ?? ''}`;
+function selectionSubtitleMode(selection, item = null) {
+  if (selection?.subtitleTrackIndex === null) return 'off';
+  if (selection?.subtitleMode) return selection.subtitleMode;
+  const track = item?.tracks?.subtitles?.find((candidate) => candidate.index === selection?.subtitleTrackIndex);
+  return ['hdmv_pgs_subtitle', 'dvd_subtitle'].includes(track?.codec) ? 'ocr-text' : 'text';
+}
+
+function trackSelectionKey(mediaId, selection, item = null) {
+  return `${mediaId || ''}:${selection?.audioTrackIndex ?? ''}:${selection?.subtitleTrackIndex ?? ''}:${selectionSubtitleMode(selection, item)}:${selection?.rendition === 'qhd-1440p' ? 'qhd-1440p' : 'source'}`;
 }
 
 
@@ -2035,12 +2128,17 @@ function selectedSharedTracks(item, selection) {
   const subtitle = selection.subtitleTrackIndex === null
     ? null
     : item.tracks.subtitles?.find((track) => track.index === selection.subtitleTrackIndex);
-  return audio && (selection.subtitleTrackIndex === null || subtitle) ? { audio, subtitle } : null;
+  const mode = selectionSubtitleMode(selection, item);
+  const imageSubtitle = ['hdmv_pgs_subtitle', 'dvd_subtitle', 'dvb_subtitle', 'xsub'].includes(subtitle?.codec);
+  const ocrSubtitle = ['hdmv_pgs_subtitle', 'dvd_subtitle'].includes(subtitle?.codec);
+  return audio && (selection.subtitleTrackIndex === null || (subtitle && (imageSubtitle ? (mode === 'ocr-text' && ocrSubtitle) : mode === 'text'))) ? { audio, subtitle } : null;
 }
 
-function trackLabel(track, ordinal) {
+function trackLabel(track, ordinal, subtitleMode = null) {
   const details = [track.language, track.title].filter(Boolean).join(' — ');
-  return details || `${track.kind === 'audio' ? t('audioTrackLabel') : t('subtitleTrackLabel')} ${ordinal + 1}`;
+  const label = details || `${track.kind === 'audio' ? t('audioTrackLabel') : t('subtitleTrackLabel')} ${ordinal + 1}`;
+  if (track.kind !== 'subtitle' || !['hdmv_pgs_subtitle', 'dvd_subtitle'].includes(track.codec)) return label;
+  return `${label} — ${t('subtitleOcrText')}`;
 }
 
 function setTrackPlaybackStatus(message = '', tone = '', { recovery = false } = {}) {
@@ -2123,15 +2221,32 @@ function rememberTrackDraft() {
   state.shared.trackDraft = {
     mediaId: item.mediaId,
     audioValue: elements.audioTrackSelect.value,
-    subtitleValue: elements.subtitleTrackSelect.value
+    subtitleValue: elements.subtitleTrackSelect.value,
+    renditionValue: elements.renditionSelect?.value || 'source'
   };
+}
+
+function ensureRenditionSelect() {
+  if (elements.renditionSelect) return elements.renditionSelect;
+  const label = document.createElement('label');
+  label.className = 'track-selection-rendition';
+  label.textContent = t('renditionLabel');
+  const select = document.createElement('select');
+  select.id = 'renditionSelect';
+  select.append(new Option(t('renditionSource'), 'source'), new Option(t('renditionQhd'), 'qhd-1440p'));
+  select.addEventListener('change', rememberTrackDraft);
+  label.append(select);
+  elements.trackControls.prepend(label);
+  elements.renditionSelect = select;
+  return select;
 }
 
 function renderTrackControls(roomState) {
   const item = state.items[state.activeIndex];
   const tracks = item?.tracks;
   const hasTracks = isSharedMode() && tracks?.status === 'available' && Array.isArray(tracks.audio) && tracks.audio.length > 0;
-  const hasTrackChoice = hasTracks && (tracks.audio.length > 1 || (tracks.subtitles?.length || 0) > 0);
+  const hasTrackChoice = hasTracks;
+  const renditionSelect = ensureRenditionSelect();
   elements.trackControls.hidden = !hasTrackChoice;
   elements.trackControls.classList.remove('is-collapsed');
   elements.trackSelectionSummary.hidden = true;
@@ -2142,11 +2257,11 @@ function renderTrackControls(roomState) {
   }
   const selection = roomState?.trackSelection || { audioTrackIndex: null, subtitleTrackIndex: null };
   const host = isSharedHost();
-  const buildOptions = (select, entries, emptyLabel, selectedValue, disableEmpty = false) => {
+  const buildOptions = (select, entries, emptyLabel, selectedValue, disableEmpty = false, optionValue = (track) => String(track.index)) => {
     const emptyOption = emptyLabel ? new Option(emptyLabel, '') : null;
     if (emptyOption) emptyOption.disabled = disableEmpty;
     select.replaceChildren(...(emptyOption ? [emptyOption] : []), ...entries.map((track, index) => {
-      const option = new Option(trackLabel(track, index), String(track.index));
+      const option = new Option(trackLabel(track, index), optionValue(track));
       return option;
     }));
     select.value = selectedValue;
@@ -2159,8 +2274,15 @@ function renderTrackControls(roomState) {
     ? state.shared.trackDraft
     : null;
   if (selection.audioTrackIndex !== null) state.shared.trackDraft = null;
+  renditionSelect.value = draft?.renditionValue ?? (selection.rendition === 'qhd-1440p' ? 'qhd-1440p' : 'source');
+  renditionSelect.disabled = !host;
   buildOptions(elements.audioTrackSelect, tracks.audio, t('audioTrackOriginal'), draft?.audioValue ?? (selection.audioTrackIndex === null ? '' : String(selection.audioTrackIndex)), selection.audioTrackIndex !== null);
-  buildOptions(elements.subtitleTrackSelect, tracks.subtitles || [], t('subtitleTrackOff'), draft?.subtitleValue ?? (selection.subtitleTrackIndex === null ? '' : String(selection.subtitleTrackIndex)));
+  const subtitleOptions = (tracks.subtitles || []).flatMap((track) => ['hdmv_pgs_subtitle', 'dvd_subtitle'].includes(track.codec)
+    ? [{ track, mode: 'ocr-text' }]
+    : ['dvb_subtitle', 'xsub'].includes(track.codec) ? [] : [{ track, mode: 'text' }]);
+  buildOptions(elements.subtitleTrackSelect, subtitleOptions, t('subtitleTrackOff'), draft?.subtitleValue ?? (selection.subtitleTrackIndex === null ? '' : `${selectionSubtitleMode(selection, item)}:${selection.subtitleTrackIndex}`), false,
+    (entry) => `${entry.mode}:${entry.track.index}`);
+  for (const [index, entry] of subtitleOptions.entries()) elements.subtitleTrackSelect.options[index + 1].textContent = trackLabel(entry.track, index, entry.mode);
   elements.trackSelectionHelp.textContent = t(host ? (isManagedLocalSession() ? 'trackSelectionLocalHelp' : 'trackSelectionHostHelp') : 'trackSelectionGuestHelp');
   elements.applyTrackSelectionButton.hidden = !host;
   elements.applyTrackSelectionButton.disabled = !host;
@@ -2174,6 +2296,8 @@ function renderTrackControls(roomState) {
   const matchesSelection = lifecycle?.mediaId === item?.mediaId
     && lifecycle?.audioTrackIndex === selection.audioTrackIndex
     && lifecycle?.subtitleTrackIndex === selection.subtitleTrackIndex
+    && lifecycle?.subtitleSelectionMode === selectionSubtitleMode(selection, item)
+    && (lifecycle?.rendition || 'source') === (selection?.rendition === 'qhd-1440p' ? 'qhd-1440p' : 'source')
     && typeof lifecycle?.selectionId === 'string';
   renderConversionProgress(lifecycle, matchesSelection);
   const canCollapse = matchesSelection && ['preparing', 'ready'].includes(lifecycle?.status);
@@ -2186,7 +2310,7 @@ function renderTrackControls(roomState) {
   elements.trackControls.classList.toggle('is-collapsed', collapsed);
   elements.trackSelectionSummary.hidden = !collapsed;
   elements.trackSelectionSummary.setAttribute('aria-expanded', String(!collapsed));
-  elements.trackSelectionSummaryDetail.textContent = `Audio: ${elements.audioTrackSelect.selectedOptions[0]?.textContent || ''} · ${t('subtitleTrackLabel')}: ${elements.subtitleTrackSelect.selectedOptions[0]?.textContent || ''}`;
+  elements.trackSelectionSummaryDetail.textContent = `Audio: ${elements.audioTrackSelect.selectedOptions[0]?.textContent || ''} · ${t('subtitleTrackLabel')}: ${elements.subtitleTrackSelect.selectedOptions[0]?.textContent || ''} · ${t('renditionLabel')}: ${renditionSelect.selectedOptions[0]?.textContent || ''}`;
   if (!matchesSelection) return;
   if (lifecycle.status === 'preparing') setTrackPlaybackStatus(t('hlsPreparing'));
   else if (lifecycle.status === 'ready') {
@@ -2194,8 +2318,15 @@ function renderTrackControls(roomState) {
       ? 'hlsReadySubtitlePending'
       : lifecycle.subtitleStatus === 'delayed' ? 'hlsReadySubtitleDelayed' : 'hlsReady'));
   }
-  else if (lifecycle.status === 'timeout') setTrackPlaybackStatus(t('hlsTimeout'), 'fallback', { recovery: true });
-  else if (lifecycle.status === 'failed') setTrackPlaybackStatus(t('hlsFailed', { reason: lifecycle.reason || 'failed' }), 'fallback', { recovery: true });
+  else if (lifecycle.status === 'timeout') {
+    const mode = selectionSubtitleMode(selection, item);
+    if (mode === 'ocr-text') setTrackPlaybackStatus(t('hlsOcrFailed'), 'fallback');
+    else setTrackPlaybackStatus(t('hlsTimeout'), 'fallback', { recovery: true });
+  }
+  else if (lifecycle.status === 'failed') {
+    const mode = selectionSubtitleMode(selection, item);
+    setTrackPlaybackStatus(mode === 'ocr-text' ? t('hlsOcrFailed') : t('hlsFailed', { reason: lifecycle.reason || 'failed' }), 'fallback', { recovery: mode !== 'ocr-text' });
+  }
 }
 
 function ensureSubtitleOverlay() {
@@ -2405,6 +2536,26 @@ function hasPendingOutgoingNavigation(sourceKey) {
     && sourceKey === state.shared.hls.sourceKey);
 }
 
+function recoverableHlsFailure(attempts) {
+  return Number.isSafeInteger(attempts) && attempts >= 0 && attempts < HLS_RECOVERY_MAX_ATTEMPTS;
+}
+
+function retrySharedHls(item, selection, lifecycle, sourceKey, loadId, stage) {
+  if (!isSharedMode() || !isCurrentSharedHlsLoad(sourceKey, loadId) || hasPendingOutgoingNavigation(sourceKey)
+    || !recoverableHlsFailure(state.shared.hls.recoveryAttempts)) return false;
+  state.shared.hls.recoveryAttempts += 1;
+  const attempt = state.shared.hls.recoveryAttempts;
+  reportHlsDiagnostic(stage, { type: 'recovery', detail: 'retry' });
+  if (state.shared.hls.recoveryTimer) window.clearTimeout(state.shared.hls.recoveryTimer);
+  state.shared.hls.recoveryTimer = window.setTimeout(() => {
+    state.shared.hls.recoveryTimer = null;
+    if (!isSharedMode() || state.shared.hls.sourceKey !== sourceKey || hasPendingOutgoingNavigation(sourceKey)) return;
+    state.shared.hls.forceReload = true;
+    loadSharedHls(item, selection, lifecycle);
+  }, HLS_RECOVERY_DELAY_MS * attempt);
+  return true;
+}
+
 function fallBackToSharedMedia(item, sourceKey, playbackFailureStage = null, loadId = state.shared.hls.loadId) {
   if (!isSharedMode() || !isCurrentSharedHlsLoad(sourceKey, loadId) || hasPendingOutgoingNavigation(sourceKey)) return;
   const fallbackPosition = currentSharedPosition();
@@ -2458,6 +2609,8 @@ function hlsLifecycleMatches(item, selection, lifecycle) {
   return lifecycle?.mediaId === item?.mediaId
     && lifecycle?.audioTrackIndex === selection?.audioTrackIndex
     && lifecycle?.subtitleTrackIndex === selection?.subtitleTrackIndex
+    && lifecycle?.subtitleSelectionMode === selectionSubtitleMode(selection, item)
+    && (lifecycle?.rendition || 'source') === (selection?.rendition === 'qhd-1440p' ? 'qhd-1440p' : 'source')
     && typeof lifecycle?.selectionId === 'string';
 }
 
@@ -2585,13 +2738,15 @@ function activateSelectedHlsSubtitle(client, subtitleTrackIndex, refreshTextTrac
 }
 
 function loadSharedHls(item, selection, lifecycle) {
+  const forceReload = state.shared.hls.forceReload;
+  state.shared.hls.forceReload = false;
   state.shared.hls.cleared = false;
   // A generation identity prevents a same-track replacement from retaining a
   // detached old MSE client merely because its stream indexes match.
   const sourceKey = hlsGenerationKey(item, selection, lifecycle);
   // Lifecycle state is replayed over SSE. Never replace a client while its CMAF
   // init is appending merely because the identical ready state arrives again.
-  if (state.shared.hls.sourceKey === sourceKey && state.shared.hls.client) return;
+  if (!forceReload && state.shared.hls.sourceKey === sourceKey && state.shared.hls.client) return;
   if (state.shared.hls.fallbackKey === sourceKey) {
     destroyHlsClient();
     elements.video.src = sharedMediaUrl(item.mediaId);
@@ -2604,12 +2759,21 @@ function loadSharedHls(item, selection, lifecycle) {
   state.shared.hls.fallbackKey = null;
   state.shared.hls.playbackFailureStage = null;
   state.shared.hls.suppressNextVideoAbort = false;
+  if (!forceReload) state.shared.hls.recoveryAttempts = 0;
   state.shared.hls.sourceKey = sourceKey;
   state.shared.hls.mediaId = item.mediaId;
   clearError();
   setTrackPlaybackStatus(t('hlsLoading'));
   const source = sharedHlsUrl(item.mediaId);
-  const unavailable = (stage = 'fragment') => fallBackToSharedMedia(item, sourceKey, stage, loadId);
+  const unavailable = (stage = 'fragment') => {
+    if (retrySharedHls(item, selection, lifecycle, sourceKey, loadId, stage)) return;
+    const mode = selectionSubtitleMode(selection, item);
+    if (mode === 'ocr-text') {
+      setTrackPlaybackStatus(t('hlsOcrFailed'), 'fallback');
+      return;
+    }
+    fallBackToSharedMedia(item, sourceKey, stage, loadId);
+  };
   const markReady = scheduleSharedHlsFallback(item, sourceKey, loadId);
   if (window.Hls?.isSupported?.()) {
     // Chromium accepts this CMAF init directly, but hls.js worker demuxing can fail its
@@ -2617,17 +2781,18 @@ function loadSharedHls(item, selection, lifecycle) {
     // the main thread so MediaSource receives the proven append sequence.
     const client = new window.Hls({ enableWorker: false, renderTextTracksNatively: true, subtitleDisplay: false, manifestLoadingMaxRetry: 2, levelLoadingMaxRetry: 2, fragLoadingMaxRetry: 2 });
     state.shared.hls.client = client;
-    bindAggregateSubtitleOverlay(sharedHlsSubtitleUrl(item.mediaId), selection.subtitleTrackIndex, client);
-    const disableNativeSubtitles = () => {
+    const subtitleMode = selectionSubtitleMode(selection, item);
+    if (['text', 'ocr-text'].includes(subtitleMode)) bindAggregateSubtitleOverlay(sharedHlsSubtitleUrl(item.mediaId), selection.subtitleTrackIndex, client);
+    const configureSubtitles = () => {
       client.subtitleTrack = -1;
       client.subtitleDisplay = false;
     };
     client.on(window.Hls.Events.MANIFEST_PARSED, () => {
-      disableNativeSubtitles();
+      configureSubtitles();
       markReady();
     });
     client.on(window.Hls.Events.SUBTITLE_TRACKS_UPDATED, () => {
-      disableNativeSubtitles();
+      configureSubtitles();
       reportSubtitleTrackDiagnostic('rendition-update', client, null, Array.from(elements.video.textTracks || []).length);
     });
     client.on(window.Hls.Events.ERROR, (_, data) => {
@@ -2645,7 +2810,7 @@ function loadSharedHls(item, selection, lifecycle) {
     elements.video.addEventListener('error', () => unavailable('fragment'), { once: true });
     elements.video.src = source;
     elements.video.load();
-    bindAggregateSubtitleOverlay(sharedHlsSubtitleUrl(item.mediaId), selection.subtitleTrackIndex);
+    if (['text', 'ocr-text'].includes(selectionSubtitleMode(selection, item))) bindAggregateSubtitleOverlay(sharedHlsSubtitleUrl(item.mediaId), selection.subtitleTrackIndex);
     return;
   }
   unavailable();
@@ -2714,11 +2879,79 @@ function scheduleSharedRoomRecovery() {
   }, 1000);
 }
 
+function noteSharedSseActivity() {
+  state.shared.lastSseActivityAt = Date.now();
+  if (state.shared.sseLivenessTimer) window.clearTimeout(state.shared.sseLivenessTimer);
+  state.shared.sseLivenessTimer = window.setTimeout(() => {
+    state.shared.sseLivenessTimer = null;
+    if (!isSharedMode() || Date.now() - state.shared.lastSseActivityAt < SSE_LIVENESS_TIMEOUT_MS) return;
+    // EventSource can remain nominally open across a transport change. Refresh
+    // the authoritative snapshot and replace that stale subscription.
+    void recoverSharedRoomState({ allowCurrentSequence: true });
+    openSharedEvents();
+  }, SSE_LIVENESS_TIMEOUT_MS);
+}
+
+function openSharedEvents() {
+  if (!isSharedMode()) return;
+  if (state.shared.eventSource) state.shared.eventSource.close();
+  const eventSource = new EventSource(roomUrl('/api/events'));
+  const receive = (callback) => (event) => {
+    noteSharedSseActivity();
+    try { callback(JSON.parse(event.data)); } catch (error) { console.warn('Invalid shared room event', error); }
+  };
+  eventSource.addEventListener('snapshot', receive((snapshot) => {
+    if (Array.isArray(snapshot.media) && isSharedMode()) setSharedItems(snapshot.media);
+    void applyRoomState(snapshot.state, { allowCurrentSequence: true });
+  }));
+  eventSource.addEventListener('library', receive(({ media }) => {
+    if (Array.isArray(media) && isSharedMode()) setSharedItems(media);
+  }));
+  eventSource.addEventListener('state', receive((roomState) => { void applyRoomState(roomState); }));
+  eventSource.addEventListener('heartbeat', receive(() => {}));
+  eventSource.onerror = () => updateStatus(t('sharedRequestFailed'));
+  state.shared.eventSource = eventSource;
+  noteSharedSseActivity();
+}
+
+function checkSharedPlaybackWatchdog() {
+  const video = elements.video;
+  const sourceKey = state.shared.hls.sourceKey;
+  if (!isSharedMode() || !state.shared.desiredPlaying || sharedStartIsScheduled() || !sourceKey || !state.shared.hls.client
+    || video.seeking || video.ended || !Number.isFinite(video.currentTime)) {
+    state.shared.playbackWatchdogPosition = null;
+    state.shared.playbackWatchdogAt = Date.now();
+    return;
+  }
+  const now = Date.now();
+  if (state.shared.playbackWatchdogPosition === null || Math.abs(video.currentTime - state.shared.playbackWatchdogPosition) > 0.05) {
+    state.shared.playbackWatchdogPosition = video.currentTime;
+    state.shared.playbackWatchdogAt = now;
+    return;
+  }
+  if (now - state.shared.playbackWatchdogAt < SHARED_PLAYBACK_STALL_MS) return;
+  state.shared.playbackWatchdogAt = now;
+  const item = state.items[state.activeIndex];
+  sharedPlaybackDiagnostic('buffer', state.shared.roomState?.sequence, 'stalled');
+  const roomState = state.shared.roomState;
+  if (item && roomState && hlsLifecycleMatches(item, roomState.trackSelection, roomState.hls)
+    && !retrySharedHls(item, roomState.trackSelection, roomState.hls, sourceKey, state.shared.hls.loadId, 'fragment')) {
+    fallBackToSharedMedia(item, sourceKey, 'fragment');
+  }
+}
+
+function startSharedPlaybackWatchdog() {
+  if (state.shared.playbackWatchdogTimer) return;
+  state.shared.playbackWatchdogAt = Date.now();
+  state.shared.playbackWatchdogTimer = window.setInterval(checkSharedPlaybackWatchdog, 1000);
+}
+
 function foregroundRoomStateChanged(previousRoomState, roomState) {
   if (!previousRoomState) return true;
   return previousRoomState.mediaId !== roomState.mediaId
     || previousRoomState.position !== roomState.position
     || previousRoomState.playing !== roomState.playing
+    || previousRoomState.startAt !== roomState.startAt
     || JSON.stringify(previousRoomState.trackSelection || {}) !== JSON.stringify(roomState.trackSelection || {})
     || JSON.stringify(previousRoomState.hls || {}) !== JSON.stringify(roomState.hls || {});
 }
@@ -2730,6 +2963,7 @@ function foregroundSourceIdentity(roomState) {
     roomState?.mediaId || '',
     selection.audioTrackIndex ?? '',
     selection.subtitleTrackIndex ?? '',
+    selection.rendition === 'qhd-1440p' ? 'qhd-1440p' : 'source',
     lifecycle.mediaId || '',
     lifecycle.selectionId || ''
   ].join(':');
@@ -2801,6 +3035,7 @@ async function applyRoomState(roomState, { allowCurrentSequence = false } = {}) 
     if (index >= 0 && (state.activeIndex !== index || state.shared.hls.selectionKey !== selectionKey
       || state.persistence.sourceGeneration !== persistenceSourceGeneration)) {
       sourceChanged = true;
+      cancelScheduledSharedStart();
       revokeCurrentObjectUrl();
       state.activeIndex = index;
       const item = state.items[index];
@@ -2848,15 +3083,19 @@ async function applyRoomState(roomState, { allowCurrentSequence = false } = {}) 
           if (isCurrentForegroundSource()) showError(t('defaultPlaybackError'));
         }
       };
-      if (!sourceChanged && elements.video.readyState >= HTMLMediaElement.HAVE_METADATA) syncPosition();
+      const preserveLocalPosition = shouldPreserveLocalPlaybackPosition(roomState, previousRoomState, sourceChanged);
+      const scheduledSeek = !preserveLocalPosition
+        && prepareScheduledSharedSeek(roomState, previousRoomState, sourceChanged, syncPosition);
+      if (preserveLocalPosition) {
+        // Same-source play/pause controls only playback; each viewer retains its local frame.
+      } else if (scheduledSeek) {
+        // The helper paused and applied this explicit seek once; its timer owns resumption.
+      } else if (!sourceChanged && elements.video.readyState >= HTMLMediaElement.HAVE_METADATA) syncPosition();
       else if (state.shared.hls.fallbackKey !== hlsGenerationKey(item, roomState.trackSelection, roomState.hls)) elements.video.onloadedmetadata = syncPosition;
-      const generationKey = hlsGenerationKey(item, roomState.trackSelection, roomState.hls);
-      const hlsStarting = selectedSharedTracks(item, roomState.trackSelection)
-        && state.shared.hls.sourceKey !== generationKey
-        && state.shared.hls.fallbackKey !== generationKey;
-      if (playing && !hlsStarting) {
-        await playSharedRemoteMedia(isCurrentApplication);
-      } else if (!playing && isCurrentApplication()) {
+      if (playing) {
+        scheduleSharedRemoteStart(roomState, isCurrentApplication);
+      } else if (isCurrentApplication()) {
+        cancelScheduledSharedStart();
         setSharedDriftPlaybackRate(1);
         setRemoteAudioPrompt(false);
         try {
@@ -3073,25 +3312,8 @@ async function initialiseSharedRoom() {
     ]);
     setSharedItems(media);
     await applyRoomState(roomState);
-    const eventSource = new EventSource(roomUrl('/api/events'));
-    eventSource.addEventListener('snapshot', (event) => {
-      try {
-        const snapshot = JSON.parse(event.data);
-        if (Array.isArray(snapshot.media) && isSharedMode()) setSharedItems(snapshot.media);
-        void applyRoomState(snapshot.state);
-      } catch (error) { console.warn('Invalid shared room snapshot', error); }
-    });
-    eventSource.addEventListener('library', (event) => {
-      try {
-        const { media } = JSON.parse(event.data);
-        if (Array.isArray(media) && isSharedMode()) setSharedItems(media);
-      } catch (error) { console.warn('Invalid shared library event', error); }
-    });
-    eventSource.addEventListener('state', (event) => {
-      try { void applyRoomState(JSON.parse(event.data)); } catch (error) { console.warn('Invalid shared room event', error); }
-    });
-    eventSource.onerror = () => updateStatus(t('sharedRequestFailed'));
-    state.shared.eventSource = eventSource;
+    openSharedEvents();
+    startSharedPlaybackWatchdog();
     updateRoomShare();
     updateStatus(t('statusSharedConnected'));
   } catch (error) {
@@ -4000,13 +4222,14 @@ async function selectSharedTracks() {
   const audioTrackIndex = elements.audioTrackSelect.value === ''
     ? defaultEmbeddedAudioTrackIndex(item)
     : Number.parseInt(elements.audioTrackSelect.value, 10);
-  const subtitleTrackIndex = elements.subtitleTrackSelect.value === ''
-    ? null
-    : Number.parseInt(elements.subtitleTrackSelect.value, 10);
-  if (!Number.isSafeInteger(audioTrackIndex) || (subtitleTrackIndex !== null && !Number.isSafeInteger(subtitleTrackIndex))) return;
+  const rawSubtitleValue = elements.subtitleTrackSelect.value;
+  const [subtitleMode, subtitleIndex] = rawSubtitleValue === '' ? ['off', null] : rawSubtitleValue.includes(':') ? rawSubtitleValue.split(':', 2) : ['text', rawSubtitleValue];
+  const subtitleTrackIndex = subtitleIndex === null ? null : Number.parseInt(subtitleIndex, 10);
+  const rendition = elements.renditionSelect?.value || 'source';
+  if (!Number.isSafeInteger(audioTrackIndex) || !['off', 'text', 'ocr-text'].includes(subtitleMode) || !['source', 'qhd-1440p'].includes(rendition) || (subtitleTrackIndex !== null && !Number.isSafeInteger(subtitleTrackIndex))) return;
   clearError();
   setTrackPlaybackStatus(t('hlsLoading'));
-  await sendRoomCommand({ type: 'selectTracks', audioTrackIndex, subtitleTrackIndex });
+  await sendRoomCommand({ type: 'selectTracks', audioTrackIndex, subtitleTrackIndex, subtitleMode, ...(rendition === 'qhd-1440p' ? { rendition } : {}) });
 }
 
 elements.folderSelectControl.addEventListener('click', preventGuestLibraryPicker);
@@ -4059,7 +4282,8 @@ function isMobileGestureSurface(target) {
 }
 
 function isInteractiveVideoControl(target) {
-  return Boolean(target?.closest?.('button, input, [tabindex]'));
+  const control = target?.closest?.('button, input, [tabindex]');
+  return Boolean(control && control !== elements.videoFrame);
 }
 
 function releaseMobileGesturePointer(pointerId, surface = elements.videoFrame) {
@@ -4267,6 +4491,8 @@ elements.video.addEventListener('durationchange', updateVideoControls);
 elements.video.addEventListener('ratechange', enforcePlaybackRate);
 elements.video.addEventListener('volumechange', updateVideoControls);
 elements.video.addEventListener('timeupdate', () => {
+  state.shared.playbackWatchdogPosition = elements.video.currentTime;
+  state.shared.playbackWatchdogAt = Date.now();
   updateVideoProgress();
   reconcileSharedPlaybackDrift();
   const now = Date.now();
