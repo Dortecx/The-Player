@@ -12,7 +12,7 @@ const path = require('node:path');
 const { PassThrough } = require('node:stream');
 const test = require('node:test');
 const vm = require('node:vm');
-const { CPU_ENCODER, EncoderManager, createFfmpegEncoderProbe, createFfmpegRunner, createFfprobeRunner, createMediaServer, deriveHlsVodJobTimeoutMs, isHostRequest, isLoopbackRemoteAddress, normalizeConversionProgress, parseUploadLimit, resolveMediaCommand, resolveRuntimeMediaDirectory, selectLanAddresses, transformGeneratedWebVttCues, UPLOAD_PROTOCOL } = require('../server');
+const { CPU_ENCODER, EncoderManager, cacheProfileRecord, createPgsOcrRunner, createFfmpegEncoderProbe, hlsCacheKey, normalizeOcrSrtCues, validSrt, createFfmpegHardwareDecodeProbe, createFfmpegRunner, createFfprobeRunner, createMediaServer, deriveHlsVodJobTimeoutMs, isHostRequest, isLoopbackRemoteAddress, normalizeConversionProgress, parseUploadLimit, resolveMediaCommand, resolveRuntimeMediaDirectory, selectLanAddresses, transformGeneratedWebVttCues, UPLOAD_PROTOCOL } = require('../server');
 
 function request(port, options = {}, body) {
   return new Promise((resolve, reject) => {
@@ -121,13 +121,13 @@ async function startFixture(t, options = {}) {
   return { app, port };
 }
 
-function createCompletedCacheEntry(cache, content, audioTrackIndex = 1) {
+function createCompletedCacheEntry(cache, content, audioTrackIndex = 1, topology = 'selected-muxed-cmaf-independent-2s-v3') {
   const contentId = crypto.createHash('sha256').update(content).digest('hex');
-  const key = crypto.createHash('sha256').update(JSON.stringify({ contentId, audioTrackIndex, subtitleTrackIndex: null, routing: 'selected-track-routing-v1:full-transcode:transcode:transcode:none:selected-cmaf-x264-v1', topology: 'selected-muxed-cmaf-v2' })).digest('hex');
+  const key = crypto.createHash('sha256').update(JSON.stringify({ contentId, audioTrackIndex, subtitleTrackIndex: null, routing: 'selected-track-routing-v2:full-transcode:transcode:transcode:none:selected-cmaf-x264-v1:swdecode', topology })).digest('hex');
   const directory = path.join(cache, key);
   fs.mkdirSync(directory);
   fs.writeFileSync(path.join(directory, '.the-player-hls-cache-entry'), 'The Player persistent HLS cache storage\n');
-  fs.writeFileSync(path.join(directory, '.the-player-hls-cache-profile.json'), `${JSON.stringify({ contentId, audioTrackIndex, subtitleTrackIndex: null, route: 'full-transcode', videoMode: 'transcode', audioMode: 'transcode', subtitleMode: 'none', encoder: 'libx264', topology: 'selected-muxed-cmaf-v2', routingVersion: 'selected-track-routing-v1' })}\n`);
+  fs.writeFileSync(path.join(directory, '.the-player-hls-cache-profile.json'), `${JSON.stringify({ contentId, audioTrackIndex, subtitleTrackIndex: null, route: 'full-transcode', videoMode: 'transcode', audioMode: 'transcode', subtitleMode: 'none', encoder: 'libx264', hardwareDecode: false, topology, routingVersion: 'selected-track-routing-v2' })}\n`);
   fs.writeFileSync(path.join(directory, 'master.m3u8'), '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmedia_0.m3u8\n');
   fs.writeFileSync(path.join(directory, 'media_0.m3u8'), '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:1,\nsegment_0.m4s\n#EXT-X-ENDLIST\n');
   fs.writeFileSync(path.join(directory, 'init.mp4'), 'init');
@@ -156,6 +156,27 @@ test('portable launchers clean only marker-owned runtime media and preserve logs
     assert.match(launcher, /The Player persistent HLS cache storage/);
     assert.doesNotMatch(launcher, /rmdir \/s \/q "%HLS_CACHE_DIR%"/);
   }
+});
+
+test('portable RC builds use an unsuffixed first candidate, numbered later candidates, and official builds safely retain only the latest matching RC', () => {
+  const script = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'build-portable-win.ps1'), 'utf8');
+  assert.match(script, /\[ValidateSet\('Official', 'RC'\)\]\[string\]\$BuildChannel = 'Official'/);
+  assert.match(script, /\[ValidateRange\(0, 2147483647\)\]\[int\]\$RcNumber = 0/);
+  assert.match(script, /function Get-PortableReleaseLayout/);
+  assert.match(script, /if \(\$BuildChannel -eq 'RC' -and \$RcNumber -lt 1\)/);
+  assert.match(script, /if \(\$BuildChannel -eq 'Official' -and \$RcNumber -ne 0\)/);
+  assert.match(script, /if \(\$RcNumber -eq 1\) \{ "The-Player-\$Version-windows" \} else \{ "The-Player-\$Version-rc\$RcNumber-windows" \}/);
+  assert.match(script, /\$outputDirectoryName = if \(\$BuildChannel -eq 'RC'\) \{ 'portable-win-rc' \} else \{ 'portable-win' \}/);
+  assert.match(script, /function Remove-SupersededPortableReleaseCandidates/);
+  assert.match(script, /\$baseCandidateName = "The-Player-\$Version-windows\.zip"/);
+  assert.match(script, /\^The-Player-\$\(\[regex\]::Escape\(\$Version\)\)-rc\(\?<number>\(\?:\[2-9\]\|\[1-9\]\[0-9\]\+\)\)-windows\\\.zip\$/);
+  assert.match(script, /if \(\$candidate\.Name -ceq \$baseCandidateName\) \{ 1 \}/);
+  assert.match(script, /if \(\$number -eq 1\) \{ "The-Player-\$Version-windows" \} else \{ "The-Player-\$Version-rc\$number-windows" \}/);
+  assert.match(script, /Test-PortableArchiveOwnership -ArchivePath \$candidate\.FullName -ReleaseName \$candidateReleaseName/);
+  assert.match(script, /\[System\.IO\.File\]::Delete\(\$candidate\.FullName\)/);
+  assert.match(script, /if \(Test-Path -LiteralPath \$archivePath\) \{\s*throw "Refusing to overwrite existing portable ZIP: \$archivePath"/);
+  assert.match(script, /Remove-SupersededPortableReleaseCandidates -RepoRoot \$repoRoot -Version \$package\.version/);
+  assert.doesNotMatch(script, /\$OutputDirectory/);
 });
 
 test('start launcher remains an untokenized direct local player while enabling opt-in managed tracks', () => {
@@ -268,9 +289,67 @@ test('GPL runtime notice matches the current approved portable build pin', () =>
   const script = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'build-portable-win.ps1'), 'utf8');
   const notice = fs.readFileSync(path.join(__dirname, '..', 'third_party', 'FFmpeg-GPL-NOTICE.md'), 'utf8');
   const pin = /\$ffmpegAssetSha256 = "([a-f0-9]{64})"/.exec(script)?.[1];
-  assert.equal(pin, 'ac1364304fa755c892a968a4c5bc5473d3ea94fb4978d4351a392191804657b5');
+  assert.equal(pin, '053c0fc56bb5184ec3b19a689de628e89557b006759fe9ccf449f5e885ca7bc8');
   assert.match(notice, new RegExp(pin));
   assert.match(notice, /current user-approved build-script pin/i);
+});
+
+test('portable Tesseract packaging pins and validates the Spanish OCR runtime closure', () => {
+  const script = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'build-portable-win.ps1'), 'utf8');
+  assert.match(script, /mingw-w64-ucrt-x86_64-tesseract-ocr-5\.5\.6-1-any\.pkg\.tar\.zst/);
+  assert.match(script, /\$tesseractAssetSha256 = "7033fa2a3a62c08d3e2a74257e78a84b28cb9ad58af8b4d06c9cccac0cb5647c"/);
+  assert.match(script, /\$tessdataSpaSha256 = "6f2e04d02774a18f01bed44b1111f2cd7f3ba7ac9dc4373cd3f898a40ea6b464"/);
+  assert.match(script, /\$msys2Ucrt64DatabaseSha256 = "1e96f0571d16fa751ec5e3438084b48b3ee061bd6dd3d8ce033b29189030d1f0"/);
+  assert.match(script, /\$msys2Ucrt64PackageClosureSha256 = "3a578858b5c9f4be73ea9360aab2dbac0a0bb25cc0c9dd9d42539be1bb2393de"/);
+  assert.match(script, /function Resolve-Msys2PackageClosure/);
+  assert.match(script, /function Test-Msys2DescParser/);
+  assert.match(script, /function Test-Msys2ProviderResolver/);
+  assert.match(script, /function Get-Msys2PackageClosureDigest/);
+  assert.match(script, /expected 49 packages/);
+  assert.match(script, /Tesseract closure digest mismatch/);
+  assert.match(script, /tesseract 5\\\.5\\\.6/);
+  assert.match(script, /Test-Msys2DescParser/);
+  assert.match(script, /Test-Msys2ProviderResolver/);
+  assert.match(script, /%SHA256SUM%/);
+  assert.match(script, /Invoke-VerifiedAssetDownload -Curl \$curlCommand\.Source -Url "\$msys2Ucrt64PackageUrl/);
+  assert.match(script, /tesseract-msys2-package-manifest\.json/);
+  assert.match(script, /function Get-PeImportedDllNames/);
+  assert.match(script, /function Copy-TesseractRuntimeClosure/);
+  assert.match(script, /Copy-TesseractRuntimeClosure -RuntimeRoot \$runtimeRoot/);
+  assert.doesNotMatch(script, /Get-ChildItem -LiteralPath \$binRoot -File -Filter '\*\.dll' \| ForEach-Object \{\s*Copy-Item/);
+  assert.match(script, /'xmllite\.dll'/);
+  assert.match(script, /'crypt32\.dll'/);
+  assert.match(script, /'userenv\.dll'/);
+  assert.match(script, /'wldap32\.dll'/);
+  assert.match(script, /'api-ms-win-core-synch-l1-2-0\.dll'/);
+  for (const apiSet of ['conio', 'convert', 'environment', 'filesystem', 'heap', 'locale', 'math', 'multibyte', 'private', 'process', 'runtime', 'stdio', 'string', 'time', 'utility']) {
+    assert.match(script, new RegExp(`'api-ms-win-crt-${apiSet}-l1-1-0\\.dll'`));
+  }
+  assert.match(script, /Tesseract runtime closure is missing imported DLL/);
+  assert.doesNotMatch(script, /-like 'api-ms-win-\*\.dll'/);
+  assert.doesNotMatch(script, /-like 'ext-ms-win-\*\.dll'/);
+  assert.match(script, /function Test-TesseractRuntimeClosure/);
+  assert.match(script, /runtime\\tessdata\\spa\.traineddata/);
+  assert.match(script, /'--version'/);
+  assert.match(script, /'--list-langs'/);
+  assert.match(script, /TESSDATA_PREFIX/);
+  assert.match(script, /Join-Path \$RuntimeRoot 'tessdata'/);
+  assert.match(script, /Tesseract smoke found no unique TESSDATA_PREFIX/);
+  assert.match(script, /function Invoke-TesseractListLanguagesProbe/);
+  assert.match(script, /function Test-TesseractSpaLanguageList/);
+  assert.match(script, /tessdata\\spa/);
+  assert.match(script, /\[AllowEmptyString\(\)\]\[string\]\$Text/);
+  assert.match(script, /tesseract-list-langs-probe/);
+  assert.match(script, /exit=/);
+  assert.match(script, /stderr=/);
+  assert.match(script, /tessdataPrefix/);
+  assert.match(script, /tesseract-runtime-manifest\.json/);
+  assert.match(script, /Tesseract-OCR-NOTICE\.md/);
+  const notice = fs.readFileSync(path.join(__dirname, '..', 'third_party', 'Tesseract-OCR-NOTICE.md'), 'utf8');
+  assert.match(notice, /7033fa2a3a62c08d3e2a74257e78a84b28cb9ad58af8b4d06c9cccac0cb5647c/);
+  assert.match(notice, /1e96f0571d16fa751ec5e3438084b48b3ee061bd6dd3d8ce033b29189030d1f0/);
+  assert.match(notice, /3a578858b5c9f4be73ea9360aab2dbac0a0bb25cc0c9dd9d42539be1bb2393de/);
+  assert.match(notice, /6f2e04d02774a18f01bed44b1111f2cd7f3ba7ac9dc4373cd3f898a40ea6b464/);
 });
 
 test('portable fMP4 fixture derives init and media artifact paths from playlist references', () => {
@@ -303,7 +382,7 @@ test('portable fMP4 fixture failure diagnostic exposes only sanitized playlist l
   assert.doesNotMatch(script, /fixture-(?:video-playlist|hls-file): \$HlsRoot/);
 });
 
-test('BtbN selected muxed CMAF publishes init and first media artifacts before FFmpeg exits', async (t) => {
+test('BtbN selected muxed CMAF publishes independent two-second artifacts before FFmpeg exits', async (t) => {
   const ffmpeg = path.join(__dirname, '..', 'portable-win-rc', 'The-Player-1.5.5-windows', 'runtime', 'ffmpeg.exe');
   if (!fs.existsSync(ffmpeg)) {
     t.skip('Existing BtbN portable runtime is unavailable; the Windows portable fixture validates this during packaging.');
@@ -327,7 +406,7 @@ test('BtbN selected muxed CMAF publishes init and first media artifacts before F
   fs.mkdirSync(output);
   const generated = spawn(ffmpeg, [
     '-y', '-v', 'error', '-re', '-i', windowsPath(source), '-t', '14', '-map', '0:v:0', '-map', '0:1',
-    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-f', 'hls', '-hls_time', '6', '-hls_list_size', '0', '-hls_flags', 'temp_file',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-force_key_frames', 'expr:gte(t,n_forced*2)', '-sc_threshold', '0', '-c:a', 'aac', '-f', 'hls', '-hls_time', '2', '-hls_list_size', '0', '-hls_flags', 'temp_file+independent_segments',
     '-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', 'init.mp4', '-hls_segment_filename', path.win32.join(windowsPath(output), 'segment_%v_%05d.m4s'),
     '-master_pl_name', 'master.m3u8', '-var_stream_map', 'v:0,a:0', path.win32.join(windowsPath(output), 'media_%v.m3u8')
   ], { cwd: output, stdio: ['ignore', 'ignore', 'pipe'] });
@@ -354,8 +433,10 @@ test('BtbN selected muxed CMAF publishes init and first media artifacts before F
   assert.match(published.segmentUri, /^segment_0_\d+\.m4s$/);
   const master = fs.readFileSync(path.join(output, 'master.m3u8'), 'utf8');
   assert.match(master, /^#EXTM3U/m);
+  assert.match(master, /#EXT-X-INDEPENDENT-SEGMENTS/);
   assert.match(master, /\nmedia_0\.m3u8\s*$/m);
   const mediaPlaylist = fs.readFileSync(path.join(output, 'media_0.m3u8'), 'utf8');
+  assert.match(mediaPlaylist, /#EXT-X-TARGETDURATION:2/);
   assert.match(mediaPlaylist, /#EXT-X-MAP:URI="init\.mp4"/);
   assert.match(mediaPlaylist, new RegExp(`\\n${published.segmentUri}\\s*$`, 'm'));
   const init = fs.readFileSync(path.join(output, published.initUri));
@@ -786,16 +867,38 @@ test('room commands update authoritative state and reject invalid commands', asy
 
   const play = await request(port, { path: '/api/room/commands', method: 'POST', headers }, Buffer.from(JSON.stringify({ type: 'play' })));
   assert.equal(play.status, 200);
-  assert.equal(JSON.parse(play.body).state.playing, true);
+  const playing = JSON.parse(play.body).state;
+  assert.equal(playing.playing, true);
+  assert.equal(playing.startAt - playing.updatedAt, 500);
+
+  const scheduledSeek = await request(port, { path: '/api/room/commands', method: 'POST', headers }, Buffer.from(JSON.stringify({ type: 'seek', position: 20 })));
+  assert.equal(scheduledSeek.status, 200);
+  const seeking = JSON.parse(scheduledSeek.body).state;
+  assert.equal(seeking.startAt - seeking.updatedAt, 500);
+  assert.equal(seeking.position, 20);
 });
 
-test('shared playback derives its target position from the server transition clock', () => {
+test('shared HLS recovery is bounded before the original-media fallback', () => {
+  const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  const source = /function recoverableHlsFailure\(attempts\) \{([\s\S]*?)\n\}/.exec(app);
+  assert.ok(source, 'bounded HLS recovery helper is missing');
+  const recoverableHlsFailure = new Function('HLS_RECOVERY_MAX_ATTEMPTS', `return function recoverableHlsFailure(attempts) {${source[1]}\n}`)(2);
+  assert.equal(recoverableHlsFailure(0), true);
+  assert.equal(recoverableHlsFailure(1), true);
+  assert.equal(recoverableHlsFailure(2), false);
+  assert.equal(recoverableHlsFailure(-1), false);
+  assert.match(app, /if \(retrySharedHls\(item, selection, lifecycle, sourceKey, loadId, stage\)\) return;/);
+  assert.match(app, /function checkSharedPlaybackWatchdog\(\)/);
+});
+
+test('shared playback anchors its target position to the server scheduled start', () => {
   const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
   const source = /function roomPlaybackPosition\(roomState, clockOffsetMs = 0, now = Date\.now\(\)\) \{([\s\S]*?)\n\}/.exec(app);
   assert.ok(source, 'room playback position helper is missing');
   const roomPlaybackPosition = new Function(`return function roomPlaybackPosition(roomState, clockOffsetMs = 0, now = Date.now()) {${source[1]}\n}`)();
-  assert.equal(roomPlaybackPosition({ position: 20, playing: true, updatedAt: 10_000 }, 250, 12_250), 22.5);
-  assert.equal(roomPlaybackPosition({ position: 20, playing: false, updatedAt: 10_000 }, 250, 12_250), 20);
+  assert.equal(roomPlaybackPosition({ position: 20, playing: true, startAt: 11_000, updatedAt: 1 }, 250, 12_250), 21.5);
+  assert.equal(roomPlaybackPosition({ position: 20, playing: true, startAt: 13_000, updatedAt: 1 }, 250, 12_250), 20);
+  assert.equal(roomPlaybackPosition({ position: 20, playing: false, startAt: 11_000 }, 250, 12_250), 20);
 });
 
 test('particle canvas detects a stale rendered or backing-store size', () => {
@@ -820,15 +923,73 @@ test('particle canvas resets a pathological corner cluster', () => {
   assert.equal(particleDistributionNeedsReset(clustered, 1000, 800), true);
 });
 
-test('shared playback uses rate correction before seeking for larger drift', () => {
+test('shared playback accelerates only lagging clients and returns to normal rate hysteretically', () => {
   const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
-  const source = /function sharedDriftCorrection\(driftSeconds\) \{([\s\S]*?)\n\}/.exec(app);
-  assert.ok(source, 'shared drift correction helper is missing');
-  const sharedDriftCorrection = new Function(`return function sharedDriftCorrection(driftSeconds) {${source[1]}\n}`)();
-  assert.deepEqual(sharedDriftCorrection(0.08), { kind: 'none', rate: 1 });
+  const source = /function sharedDriftCorrection\(driftSeconds, currentRate = 1\) \{([\s\S]*?)\n\}/.exec(app);
+  assert.ok(source, 'hysteretic shared drift correction helper is missing');
+  const sharedDriftCorrection = new Function(`return function sharedDriftCorrection(driftSeconds, currentRate = 1) {${source[1]}\n}`)();
+  assert.deepEqual(sharedDriftCorrection(0.12), { kind: 'none', rate: 1 });
   assert.deepEqual(sharedDriftCorrection(0.3), { kind: 'rate', rate: 1.03 });
-  assert.deepEqual(sharedDriftCorrection(-0.3), { kind: 'rate', rate: 0.97 });
-  assert.deepEqual(sharedDriftCorrection(0.5), { kind: 'seek', rate: 1 });
+  assert.deepEqual(sharedDriftCorrection(0.1, 1.03), { kind: 'rate', rate: 1.03 });
+  assert.deepEqual(sharedDriftCorrection(0.07, 1.03), { kind: 'none', rate: 1 });
+  assert.deepEqual(sharedDriftCorrection(-0.1, 1.03), { kind: 'none', rate: 1 });
+  assert.deepEqual(sharedDriftCorrection(-1.5), { kind: 'none', rate: 1 }, 'ahead clients must never slow below normal speed');
+  assert.doesNotMatch(source[0], /currentTime\s*=/, 'drift correction must not hard seek');
+});
+
+test('same-source remote pause and play preserve local time, while seeks and source changes remain synchronizing', () => {
+  const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  const source = /function shouldPreserveLocalPlaybackPosition\(roomState, previousRoomState, sourceChanged\) \{([\s\S]*?)\n\}/.exec(app);
+  assert.ok(source, 'same-source transition preservation helper is missing');
+  const shouldPreserveLocalPlaybackPosition = new Function(`return function shouldPreserveLocalPlaybackPosition(roomState, previousRoomState, sourceChanged) {${source[1]}\n}`)();
+  const paused = { mediaId: 'A', position: 24, playing: false };
+  const playing = { mediaId: 'A', position: 25, playing: true };
+  assert.equal(shouldPreserveLocalPlaybackPosition(paused, playing, false), true, 'remote pause keeps the viewer time');
+  assert.equal(shouldPreserveLocalPlaybackPosition(playing, paused, false), true, 'remote play keeps the viewer time');
+  assert.equal(shouldPreserveLocalPlaybackPosition({ ...playing, position: 42 }, { ...playing, position: 24 }, false), false, 'explicit playing seek remains synchronizing');
+  assert.equal(shouldPreserveLocalPlaybackPosition({ ...paused, position: 42 }, { ...paused, position: 24 }, false), false, 'explicit paused seek remains synchronizing');
+  assert.equal(shouldPreserveLocalPlaybackPosition(playing, paused, true), false, 'source changes remain synchronizing');
+  assert.equal(shouldPreserveLocalPlaybackPosition(playing, null, false), false, 'initial restore remains synchronizing');
+  assert.match(app, /if \(preserveLocalPosition\) \{[\s\S]*?\} else if \(scheduledSeek\)/, 'same-source transitions must bypass syncPosition and metadata handlers');
+});
+
+test('scheduled shared seek pauses a playing video, resets rate, and seeks once before its start', () => {
+  const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  const source = /function prepareScheduledSharedSeek\(roomState, previousRoomState, sourceChanged, syncPosition\) \{([\s\S]*?)\n\}/.exec(app);
+  assert.ok(source, 'scheduled seek preparation helper is missing');
+  const video = { paused: false, pauseCalls: 0, pause() { this.paused = true; this.pauseCalls += 1; } };
+  const state = { shared: { driftPlaybackRate: 1.03 } };
+  let cancelled = 0;
+  let rate = null;
+  let seekCalls = 0;
+  const prepareScheduledSharedSeek = new Function('sharedStartIsScheduled', 'cancelScheduledSharedStart', 'setSharedDriftPlaybackRate', 'elements', `return function prepareScheduledSharedSeek(roomState, previousRoomState, sourceChanged, syncPosition) {${source[1]}\n}`)(
+    () => true,
+    () => { cancelled += 1; },
+    (nextRate) => { rate = nextRate; state.shared.driftPlaybackRate = nextRate; },
+    { video }
+  );
+  const handled = prepareScheduledSharedSeek(
+    { playing: true, position: 42, startAt: 20_000 },
+    { playing: true, position: 12 },
+    false,
+    () => { assert.equal(video.paused, true); assert.equal(rate, 1); seekCalls += 1; }
+  );
+  assert.equal(handled, true);
+  assert.equal(video.pauseCalls, 1);
+  assert.equal(cancelled, 1);
+  assert.equal(seekCalls, 1);
+});
+
+test('shared playback schedules remote starts by sequence and cancels stale timers', () => {
+  const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  assert.match(app, /function cancelScheduledSharedStart\(\)/);
+  assert.match(app, /function scheduleSharedRemoteStart\(roomState, isCurrentApplication\)/);
+  assert.match(app, /state\.shared\.roomState\?\.sequence !== sequence/);
+  assert.match(app, /cancelScheduledSharedStart\(\);\n        setSharedDriftPlaybackRate\(1\);/);
+  assert.match(app, /sharedStartIsScheduled\(\) \|\| !sourceKey/);
+  assert.match(app, /sharedPlaybackDiagnostic\('scheduled-start', sequence/);
+  assert.match(app, /sharedPlaybackDiagnostic\('buffer', state\.shared\.roomState\?\.sequence/);
+  assert.match(app, /sharedPlaybackDiagnostic\('drift', roomState\.sequence/);
 });
 
 test('play and pause commands preserve the caller position, while rate commands are rejected', async (t) => {
@@ -961,6 +1122,26 @@ test('library replacement atomically restores a host-provided saved position onl
   assert.equal(mismatch.status, 400);
 });
 
+test('SSE heartbeat provides bounded liveness without room diagnostics', async (t) => {
+  const { port } = await startFixture(t, { sseHeartbeatMs: 10 });
+  const events = await openEvents(port);
+  const snapshot = await events.nextEvent();
+  assert.equal(snapshot.type, 'snapshot');
+  const heartbeat = await events.nextEvent();
+  assert.equal(heartbeat.type, 'heartbeat');
+  assert.deepEqual(Object.keys(heartbeat.data), ['sequence']);
+  assert.equal(heartbeat.data.sequence, 0);
+  events.response.destroy();
+});
+
+test('guest client refreshes stale SSE room state and watches non-advancing HLS playback', () => {
+  const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  assert.match(app, /eventSource\.addEventListener\('heartbeat', receive\(\(\) => \{\}\)\);/);
+  assert.match(app, /void recoverSharedRoomState\(\{ allowCurrentSequence: true \}\);/);
+  assert.match(app, /openSharedEvents\(\);/);
+  assert.match(app, /state\.shared\.playbackWatchdogTimer = window\.setInterval\(checkSharedPlaybackWatchdog, 1000\);/);
+});
+
 test('SSE sends an authoritative initial snapshot and broadcasts replacement and clear updates', async (t) => {
   const { port } = await startFixture(t);
   const first = JSON.parse((await rawUpload(port, 'first.mp4', Buffer.from('first'))).body).media;
@@ -1091,20 +1272,31 @@ test('host-only track selection converges through room and SSE state and validat
   assert.equal(guest.status, 403);
   const selected = await roomCommand(port, { type: 'selectTracks', audioTrackIndex: 2, subtitleTrackIndex: 3 }, { 'X-Host': 'yes' });
   assert.equal(selected.status, 200);
-  assert.deepEqual(JSON.parse(selected.body).state.trackSelection, { audioTrackIndex: 2, subtitleTrackIndex: 3 });
+  assert.deepEqual(JSON.parse(selected.body).state.trackSelection, { audioTrackIndex: 2, subtitleTrackIndex: 3, subtitleMode: 'text' });
+  const qhd = await roomCommand(port, { type: 'selectTracks', audioTrackIndex: 2, subtitleTrackIndex: 3, rendition: 'qhd-1440p' }, { 'X-Host': 'yes' });
+  assert.equal(qhd.status, 200);
+  assert.deepEqual(JSON.parse(qhd.body).state.trackSelection, { audioTrackIndex: 2, subtitleTrackIndex: 3, subtitleMode: 'text', rendition: 'qhd-1440p' });
+  await events.nextEvent(); // Original selection state.
   const stateEvent = await events.nextEvent();
   assert.equal(stateEvent.type, 'state');
-  assert.deepEqual(stateEvent.data.trackSelection, { audioTrackIndex: 2, subtitleTrackIndex: 3 });
-  assert.deepEqual(JSON.parse((await request(port, { path: '/api/room?token=test-room-token' })).body).state.trackSelection, { audioTrackIndex: 2, subtitleTrackIndex: 3 });
+  assert.deepEqual(stateEvent.data.trackSelection, { audioTrackIndex: 2, subtitleTrackIndex: 3, subtitleMode: 'text', rendition: 'qhd-1440p' });
+  assert.deepEqual(JSON.parse((await request(port, { path: '/api/room?token=test-room-token' })).body).state.trackSelection, { audioTrackIndex: 2, subtitleTrackIndex: 3, subtitleMode: 'text', rendition: 'qhd-1440p' });
+  const invalidRendition = await roomCommand(port, { type: 'selectTracks', audioTrackIndex: 2, subtitleTrackIndex: 3, rendition: '1080p' }, { 'X-Host': 'yes' });
+  assert.equal(invalidRendition.status, 422);
 
   for (const subtitleTrackIndex of [4, 5, 99]) {
     const rejected = await roomCommand(port, { type: 'selectTracks', audioTrackIndex: 1, subtitleTrackIndex }, { 'X-Host': 'yes' });
     assert.equal(rejected.status, 422);
     assert.doesNotMatch(rejected.body.toString(), /ffmpeg|path|pgs|vobsub/i);
   }
+  const retiredSubtitleMode = await roomCommand(port, { type: 'selectTracks', audioTrackIndex: 1, subtitleTrackIndex: 4, subtitleMode: 'burn-in' }, { 'X-Host': 'yes' });
+  assert.equal(retiredSubtitleMode.status, 422);
+  const pgsOcr = await roomCommand(port, { type: 'selectTracks', audioTrackIndex: 1, subtitleTrackIndex: 4, subtitleMode: 'ocr-text' }, { 'X-Host': 'yes' });
+  assert.equal(pgsOcr.status, 200);
+  assert.deepEqual(JSON.parse(pgsOcr.body).state.trackSelection, { audioTrackIndex: 1, subtitleTrackIndex: 4, subtitleMode: 'ocr-text' });
   const clearSubtitle = await roomCommand(port, { type: 'selectTracks', audioTrackIndex: 1, subtitleTrackIndex: null }, { 'X-Host': 'yes' });
   assert.equal(clearSubtitle.status, 200);
-  assert.deepEqual(JSON.parse(clearSubtitle.body).state.trackSelection, { audioTrackIndex: 1, subtitleTrackIndex: null });
+  assert.deepEqual(JSON.parse(clearSubtitle.body).state.trackSelection, { audioTrackIndex: 1, subtitleTrackIndex: null, subtitleMode: 'off' });
   events.response.destroy();
 });
 
@@ -1201,6 +1393,166 @@ test('protected fMP4 HLS master playlist tokenizes init fragments, media segment
   await waitFor(() => !fs.existsSync(clearDirectory), 'clear cleanup did not remove HLS artifacts');
 });
 
+test('HEVC 10-bit hardware decode probe is bounded and validates the selected source stream independently of encoder capability', async () => {
+  const calls = [];
+  const probe = createFfmpegHardwareDecodeProbe({
+    spawnProcess(command, args, options) {
+      calls.push({ command, args, options });
+      const child = new EventEmitter();
+      child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.kill = () => true;
+      queueMicrotask(() => child.emit('close', 0));
+      return child;
+    }
+  });
+  assert.equal(await probe('h264_nvenc', '/uploaded/ten-bit-hevc.mkv', { index: 7 }), true);
+  assert.deepEqual(calls[0].args, ['-v', 'error', '-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda', '-i', '/uploaded/ten-bit-hevc.mkv', '-map', '0:7', '-frames:v', '1', '-an', '-f', 'null', '-']);
+  assert.equal(calls[0].options.shell, false);
+
+  assert.equal(await probe('h264_nvenc', '/uploaded/ten-bit-hevc.mkv', { index: 7 }, 'd3d11va-nvenc-nv12'), true);
+  assert.deepEqual(calls[1].args, ['-v', 'error', '-hwaccel', 'd3d11va', '-hwaccel_output_format', 'd3d11', '-i', '/uploaded/ten-bit-hevc.mkv', '-map', '0:7', '-frames:v', '1', '-an', '-vf', 'hwdownload,format=p010le,format=nv12', '-c:v', 'h264_nvenc', '-pix_fmt', 'nv12', '-f', 'null', '-'], 'OCR NVENC admission probes the complete RTX-validated decode→download→encode chain');
+
+  const runner = createFfmpegRunner({
+    spawnProcess(command, args) {
+      calls.push({ command, args });
+      const child = new EventEmitter();
+      child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.kill = () => true;
+      queueMicrotask(() => child.emit('close', 1));
+      return child;
+    }
+  });
+  await assert.rejects(runner('/uploaded/ten-bit-hevc.mkv', '/output', {
+    videoTrack: { index: 7 }, audioTrack: { index: 11 }, route: { video: 'transcode', audio: 'copy' }, encoder: 'h264_nvenc', hardwareDecode: true
+  }), /FFmpeg failed/);
+  const encodeArgs = calls[2].args;
+  assert.deepEqual(encodeArgs.slice(encodeArgs.indexOf('-progress') + 2, encodeArgs.indexOf('-i')), ['-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda']);
+  assert.equal(encodeArgs.includes('-vf'), false, 'source resolution remains unscaled');
+  assert.equal(encodeArgs[encodeArgs.indexOf('-filter_complex') + 1], '[0:7]scale_cuda=format=nv12[v]', 'CUDA frames must be converted on-device for H.264 NVENC');
+  assert.equal(encodeArgs[encodeArgs.indexOf('-map') + 1], '[v]');
+  assert.equal(encodeArgs[encodeArgs.indexOf('-pix_fmt') + 1], 'nv12');
+
+  await assert.rejects(runner('/uploaded/ten-bit-hevc.mkv', '/output', {
+    videoTrack: { index: 7 }, audioTrack: { index: 11 }, route: { video: 'transcode', audio: 'copy', subtitle: 'webvtt' }, encoder: 'h264_nvenc', hardwareDecode: true, hardwareDecodeBackend: 'd3d11va-nvenc-nv12'
+  }), /FFmpeg failed/);
+  const ocrEncodeArgs = calls[3].args;
+  assert.deepEqual(ocrEncodeArgs.slice(ocrEncodeArgs.indexOf('-progress') + 2, ocrEncodeArgs.indexOf('-i')), ['-hwaccel', 'd3d11va', '-hwaccel_output_format', 'd3d11']);
+  assert.equal(ocrEncodeArgs[ocrEncodeArgs.indexOf('-filter_complex') + 1], '[0:7]hwdownload,format=p010le,format=nv12[v]');
+  assert.equal(ocrEncodeArgs.includes('scale_d3d11'), false);
+  assert.equal(ocrEncodeArgs[ocrEncodeArgs.indexOf('-pix_fmt') + 1], 'nv12');
+});
+
+test('QHD rendition scales within 2560×1440, preserves GPU paths, and has a distinct cache identity', async () => {
+  const calls = [];
+  const runner = createFfmpegRunner({ spawnProcess(command, args) {
+    calls.push(args);
+    const child = new EventEmitter(); child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.kill = () => true;
+    queueMicrotask(() => child.emit('close', 1)); return child;
+  } });
+  await assert.rejects(runner('/safe/input.mkv', '/safe/output', {
+    rendition: 'qhd-1440p', videoTrack: { index: 7 }, audioTrack: { index: 11 },
+    route: { video: 'transcode', audio: 'copy', subtitle: 'webvtt' }, encoder: 'h264_nvenc', hardwareDecode: true, hardwareDecodeBackend: 'd3d11va-nvenc-nv12'
+  }), /FFmpeg failed/);
+  const d3d = calls[0];
+  assert.equal(d3d[d3d.indexOf('-filter_complex') + 1], '[0:7]hwdownload,format=p010le,format=nv12,scale=2560:1440:force_original_aspect_ratio=decrease,pad=2560:1440:(ow-iw)/2:(oh-ih)/2:color=black[v]');
+  assert.equal(d3d.includes('h264_nvenc'), true);
+  assert.equal(d3d.filter((value) => value === 'v:0,a:0').length, 1, 'QHD remains a single HLS variant');
+  const media = { contentId: 'a'.repeat(64) };
+  const route = { mode: 'video-transcode', video: 'transcode', audio: 'copy', subtitle: 'none' };
+  assert.notEqual(hlsCacheKey(media, { audioTrackIndex: 11, subtitleTrackIndex: null, subtitleMode: 'off' }, route, 'h264_nvenc'), hlsCacheKey(media, { audioTrackIndex: 11, subtitleTrackIndex: null, subtitleMode: 'off', rendition: 'qhd-1440p' }, route, 'h264_nvenc'));
+});
+
+test('two-second independent CMAF boundaries preserve encoding topologies and isolate legacy six-second cache entries', async (t) => {
+  const calls = [];
+  const runner = createFfmpegRunner({ spawnProcess(command, args) {
+    calls.push(args);
+    const child = new EventEmitter(); child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.kill = () => true;
+    queueMicrotask(() => child.emit('close', 1)); return child;
+  } });
+  const plans = [
+    { name: 'CPU', delivery: { videoTrack: { index: 7 }, audioTrack: { index: 11 }, route: { video: 'transcode', audio: 'copy', subtitle: 'none' }, encoder: CPU_ENCODER } },
+    { name: 'CUDA NVENC', delivery: { videoTrack: { index: 7 }, audioTrack: { index: 11 }, route: { video: 'transcode', audio: 'copy', subtitle: 'none' }, encoder: 'h264_nvenc', hardwareDecode: true } },
+    { name: 'D3D11VA OCR', delivery: { videoTrack: { index: 7 }, audioTrack: { index: 11 }, subtitleTrack: { index: 14 }, ocrSubtitlePath: '/safe/subtitles.srt', route: { video: 'transcode', audio: 'copy', subtitle: 'webvtt' }, encoder: 'h264_nvenc', hardwareDecode: true, hardwareDecodeBackend: 'd3d11va-nvenc-nv12' } }
+  ];
+  for (const { name, delivery } of plans) await assert.rejects(runner('/safe/input.mkv', '/safe/output', delivery), /FFmpeg failed/, name);
+  for (const [index, { name }] of plans.entries()) {
+    const args = calls[index];
+    assert.deepEqual(args.slice(args.indexOf('-f'), args.indexOf('-f') + 8), ['-f', 'hls', '-hls_time', '2', '-hls_list_size', '0', '-hls_flags', 'temp_file+independent_segments'], name);
+    assert.deepEqual(args.slice(args.indexOf('-force_key_frames'), args.indexOf('-force_key_frames') + 2), ['-force_key_frames', 'expr:gte(t,n_forced*2)'], name);
+    assert.equal(args.includes('-hls_segment_type'), true, name);
+  }
+  assert.deepEqual(calls[0].slice(calls[0].indexOf('-sc_threshold'), calls[0].indexOf('-sc_threshold') + 2), ['-sc_threshold', '0']);
+  for (const index of [1, 2]) assert.deepEqual(calls[index].slice(calls[index].indexOf('-forced-idr'), calls[index].indexOf('-forced-idr') + 4), ['-forced-idr', '1', '-no-scenecut', '1']);
+  assert.equal(calls[2][calls[2].indexOf('-filter_complex') + 1], '[0:7]hwdownload,format=p010le,format=nv12[v]', 'OCR retains D3D11VA download topology');
+  assert.equal(calls[2][calls[2].indexOf('-var_stream_map') + 1], 'v:0,a:0,s:0,sgroup:subs', 'OCR retains its WebVTT rendition');
+
+  const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'reproductor-six-second-cache-'));
+  fs.writeFileSync(path.join(cache, '.the-player-hls-cache-owner'), 'The Player persistent HLS cache storage\n');
+  t.after(() => fs.rmSync(cache, { recursive: true, force: true }));
+  createCompletedCacheEntry(cache, 'legacy-six-second-content', 1, 'selected-muxed-cmaf-v2');
+  let encodes = 0;
+  const { port } = await startFixture(t, {
+    hlsCacheDir: cache,
+    ffprobeRunner: async (filePath) => filePath.endsWith('init.mp4')
+      ? ({ streams: [{ index: 0, codec_type: 'video', codec_name: 'h264' }, { index: 1, codec_type: 'audio', codec_name: 'aac' }] })
+      : ({ streams: [{ index: 0, codec_type: 'video', codec_name: 'hevc' }, { index: 1, codec_type: 'audio', codec_name: 'aac', profile: 'LC', channels: 2 }] }),
+    ffmpegRunner: async (input, directory) => {
+      encodes += 1; fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(path.join(directory, 'master.m3u8'), '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmedia_0.m3u8\n');
+      fs.writeFileSync(path.join(directory, 'media_0.m3u8'), '#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:2,\nsegment_0.m4s\n#EXT-X-ENDLIST\n');
+      fs.writeFileSync(path.join(directory, 'init.mp4'), 'init'); fs.writeFileSync(path.join(directory, 'segment_0.m4s'), 'segment');
+    }
+  });
+  const media = JSON.parse((await rawUpload(port, 'legacy.mkv', Buffer.from('legacy-six-second-content'))).body).media;
+  await replaceLibrary(port, [media.id]); await roomCommand(port, { type: 'selectTracks', audioTrackIndex: 1, subtitleTrackIndex: null });
+  assert.equal((await request(port, { path: `/hls/${media.id}/master.m3u8?token=test-room-token` })).status, 200);
+  assert.equal(encodes, 1, 'a six-second cache profile must never be reused by the two-second topology');
+});
+
+test('image subtitle UI offers OCR text only', () => {
+  const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  assert.match(app, /subtitleOcrText: 'OCR to text'/);
+  assert.doesNotMatch(app, /experimental OCR|OCR to text \(experimental\)|OCR a texto \(experimental\)/);
+  assert.match(app, /\? \[\{ track, mode: 'ocr-text' \}\]/);
+  assert.doesNotMatch(app, /subtitleBurnIn|hlsBurnInFailed/);
+});
+
+test('HEVC 10-bit delivery validates hardware decode, profiles it in cache, and falls back once to CPU without decode flags', async (t) => {
+  const deliveries = [];
+  const decodeCalls = [];
+  const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'reproductor-hevc10-cache-'));
+  fs.writeFileSync(path.join(cache, '.the-player-hls-cache-owner'), 'The Player persistent HLS cache storage\n');
+  t.after(() => fs.rmSync(cache, { recursive: true, force: true }));
+  const { port } = await startFixture(t, {
+    hlsCacheDir: cache,
+    ffprobeRunner: async (filePath) => filePath.endsWith('init.mp4')
+      ? ({ streams: [{ index: 0, codec_type: 'video', codec_name: 'h264' }, { index: 1, codec_type: 'audio', codec_name: 'aac' }] })
+      : ({ streams: [
+        { index: 7, codec_type: 'video', codec_name: 'hevc', pix_fmt: 'yuv420p10le', field_order: 'progressive' },
+        { index: 11, codec_type: 'audio', codec_name: 'aac', profile: 'LC', channels: 2 }
+      ] }),
+    encoderManager: new EncoderManager({
+      probe: async (encoder) => encoder === 'h264_nvenc',
+      hardwareDecodeProbe: async (encoder, inputPath, videoTrack) => { decodeCalls.push({ encoder, inputPath, videoTrack }); return true; }
+    }),
+    ffmpegRunner: async (input, directory, delivery) => {
+      deliveries.push({ directory, delivery });
+      if (delivery.encoder === 'h264_nvenc') throw new Error('GPU decode/encode failed');
+      fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(path.join(directory, 'master.m3u8'), '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmedia_0.m3u8\n');
+      fs.writeFileSync(path.join(directory, 'media_0.m3u8'), '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:1,\nsegment_0.m4s\n#EXT-X-ENDLIST\n');
+      fs.writeFileSync(path.join(directory, 'init.mp4'), 'init'); fs.writeFileSync(path.join(directory, 'segment_0.m4s'), 'segment');
+    }
+  });
+  const media = JSON.parse((await rawUpload(port, 'ten-bit.mkv', Buffer.from('hevc-ten-bit'))).body).media;
+  await replaceLibrary(port, [media.id]); await roomCommand(port, { type: 'selectTracks', audioTrackIndex: 11, subtitleTrackIndex: null });
+  assert.equal((await request(port, { path: `/hls/${media.id}/master.m3u8?token=test-room-token` })).status, 200);
+  assert.equal(decodeCalls.length, 1);
+  assert.deepEqual(decodeCalls[0].videoTrack, { index: 7 });
+  assert.deepEqual(deliveries.map(({ delivery }) => [delivery.encoder, delivery.hardwareDecode]), [['h264_nvenc', true], [CPU_ENCODER, false]]);
+  assert.equal(fs.existsSync(deliveries[0].directory), false, 'failed GPU artifacts are removed before CPU retry');
+  const profilePath = path.join(cache, fs.readdirSync(cache).find((name) => /^[a-f0-9]{64}$/.test(name)), '.the-player-hls-cache-profile.json');
+  assert.equal(JSON.parse(fs.readFileSync(profilePath)).hardwareDecode, false, 'CPU fallback cache must not claim GPU decode compatibility');
+});
+
 test('selected-track routing uses bounded FFprobe metadata, exact global indexes, and skips GPU for copy-only plans', async (t) => {
   const plans = [
     { name: 'copy', videoStream: { codec_name: 'h264', pix_fmt: 'yuv420p', field_order: 'progressive' }, audioStream: { codec_name: 'aac', profile: 'LC', channels: 2 }, expected: 'copy', video: 'copy', audio: 'copy', gpuCalls: 0 },
@@ -1264,13 +1616,14 @@ test('encoder fallback, cache profile identity/reuse, and lifecycle expose only 
   assert.equal(cachedLifecycle.selectedEncoder, 'h264_nvenc'); assert.equal(cachedLifecycle.cacheHit, true);
 
   const attempts = [];
-  const fallback = await startFixture(t, { ffprobeRunner: async () => ({ streams: [
+  const diagnostics = [];
+  const fallback = await startFixture(t, { diagnosticLogger: (entry) => diagnostics.push(entry), ffprobeRunner: async () => ({ streams: [
     { index: 0, codec_type: 'video', codec_name: 'h264' },
     { index: 1, codec_type: 'audio', codec_name: 'aac' },
     { index: 2, codec_type: 'audio', codec_name: 'aac' }
   ] }), encoderManager: new EncoderManager({ probe: async (encoder) => encoder === 'h264_nvenc' }), ffmpegRunner: async (input, directory, delivery) => {
     attempts.push(delivery.encoder || CPU_ENCODER);
-    if (delivery.encoder === 'h264_nvenc') { const error = new Error('driver detail must stay private'); error.ffmpegErrorClass = 'failed'; throw error; }
+    if (delivery.encoder === 'h264_nvenc') { const error = new Error('driver detail must stay private'); error.ffmpegErrorClass = 'failed'; error.ffmpegStderrTail = 'Bearer secret-token C:\\private\\driver.log'; throw error; }
     await publish(input, directory);
   } });
   const fallbackMedia = JSON.parse((await rawUpload(fallback.port, 'fallback.mkv', Buffer.from('fallback-content'))).body).media;
@@ -1280,6 +1633,7 @@ test('encoder fallback, cache profile identity/reuse, and lifecycle expose only 
   const lifecycle = JSON.parse((await request(fallback.port, { path: '/api/room?token=test-room-token' })).body).state.hls;
   assert.equal(lifecycle.selectedEncoder, CPU_ENCODER); assert.equal(lifecycle.fallbackFrom, 'h264_nvenc'); assert.equal(lifecycle.cacheHit, false);
   assert.doesNotMatch(JSON.stringify(lifecycle), /driver detail|path|token|stderr/i);
+  assert.deepEqual(diagnostics, [`FFmpeg GPU encoder fallback media=${fallbackMedia.id} encoder=h264_nvenc hardwareDecode=false stderr=Bearer [redacted] [path]`]);
 
   // A successful CPU retry makes the failed GPU ineligible for all later
   // selections in this process; a new selection must begin on CPU directly.
@@ -1814,6 +2168,63 @@ test('aggregate subtitle overlay renders supported WebVTT italics as safe DOM no
   assert.match(keyboard, /Space:\s*\(\) => togglePlayback\(\)/, 'Space remains the global playback shortcut after fullscreen button clicks');
 });
 
+test('pointer seek returns shortcut focus to the player without taking native keyboard focus from the slider', () => {
+  const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  const helper = app.match(/function focusPlayerAfterPointerSeek\(event\) \{[\s\S]*?\n\}/)?.[0];
+  assert.ok(helper, 'pointer seek focus helper is present');
+
+  const videoFrame = { calls: [], focus(options) { this.calls.push(options); } };
+  const { focusPlayerAfterPointerSeek } = new Function('elements', `${helper}\nreturn { focusPlayerAfterPointerSeek };`)({ videoFrame });
+  focusPlayerAfterPointerSeek({ type: 'pointerup' });
+  assert.deepEqual(videoFrame.calls, [{ preventScroll: true }], 'pointer seek restores shortcuts through the player container without scrolling');
+
+  focusPlayerAfterPointerSeek({ type: 'change' });
+  assert.equal(videoFrame.calls.length, 1, 'keyboard slider changes retain the range input focus and native arrow behavior');
+  const keyboard = app.match(/function handleKeyboardShortcuts\(event\) \{[\s\S]*?\n\}/)?.[0];
+  assert.match(keyboard, /event\.altKey \|\| event\.ctrlKey \|\| event\.metaKey \|\| event\.shiftKey/, 'modified keystrokes are left untouched');
+  assert.match(keyboard, /if \(isEditableShortcutTarget\(event\.target\)\) return;/, 'inputs, selects, and contenteditable targets retain native input behavior');
+});
+
+test('fullscreen touch gestures capture the video frame but leave controls and shortcut focus behavior intact', () => {
+  const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  const surfaceHelper = app.match(/function isMobileGestureSurface\(target\) \{[\s\S]*?\n\}/)?.[0];
+  const controlHelper = app.match(/function isInteractiveVideoControl\(target\) \{[\s\S]*?\n\}/)?.[0];
+  const pointerDownHelper = app.match(/function handleMobileGesturePointerDown\(event\) \{[\s\S]*?\n\}/)?.[0];
+  const focusHelper = app.match(/function focusPlayerAfterPointerSeek\(event\) \{[\s\S]*?\n\}/)?.[0];
+  assert.ok(surfaceHelper && controlHelper && pointerDownHelper && focusHelper, 'gesture and focus helpers are present');
+
+  const capturedPointers = [];
+  const videoFrame = {
+    tabindex: -1,
+    calls: [],
+    getBoundingClientRect: () => ({ left: 0, width: 300, height: 200 }),
+    setPointerCapture(pointerId) { capturedPointers.push(pointerId); },
+    focus(options) { this.calls.push(options); },
+    closest(selector) { return selector.includes('[tabindex]') ? this : null; }
+  };
+  const videoControls = {};
+  const elements = { videoFrame, videoControls, video: { muted: false, volume: 0.5 } };
+  const { isMobileGestureSurface } = new Function('elements', `${surfaceHelper}\nreturn { isMobileGestureSurface };`)(elements);
+  const { isInteractiveVideoControl } = new Function('elements', `${controlHelper}\nreturn { isInteractiveVideoControl };`)(elements);
+  const state = { shared: { awaitingAudioActivation: false }, mobileGesture: null };
+  const { handleMobileGesturePointerDown } = new Function('elements', 'state', 'isVideoFullscreen', 'isMobileGestureSurface', 'isInteractiveVideoControl', 'resetMobileGesture', `${pointerDownHelper}\nreturn { handleMobileGesturePointerDown };`)(elements, state, () => true, isMobileGestureSurface, isInteractiveVideoControl, () => { state.mobileGesture = null; });
+  const pointerDown = (target, pointerId) => handleMobileGesturePointerDown({ pointerType: 'touch', target, currentTarget: videoFrame, pointerId, timeStamp: 1, clientX: 150, clientY: 100 });
+
+  assert.equal(pointerDown(videoFrame, 7), true, 'the programmatically focusable frame starts a touch gesture');
+  assert.deepEqual(capturedPointers, [7], 'the frame captures the active touch pointer');
+  state.mobileGesture = null;
+  const button = { closest(selector) { return selector === '.video-controls' ? videoControls : selector.includes('button') ? this : null; } };
+  const range = { closest(selector) { return selector === '.video-controls' ? videoControls : selector.includes('input') ? this : null; } };
+  assert.equal(pointerDown(button, 8), false, 'native or custom dock buttons do not start gestures');
+  assert.equal(pointerDown(range, 9), false, 'range controls retain native touch interaction');
+  assert.deepEqual(capturedPointers, [7], 'controls never capture a gesture pointer');
+
+  const { focusPlayerAfterPointerSeek } = new Function('elements', `${focusHelper}\nreturn { focusPlayerAfterPointerSeek };`)(elements);
+  focusPlayerAfterPointerSeek({ type: 'pointerup' });
+  focusPlayerAfterPointerSeek({ type: 'change' });
+  assert.deepEqual(videoFrame.calls, [{ preventScroll: true }], 'pointer seek focus remains restored while keyboard-originated changes keep their native focus');
+});
+
 test('HLS failures log a bounded sanitized server-only diagnostic without exposing it to clients', async (t) => {
   const diagnostics = [];
   const runner = createFfmpegRunner({
@@ -1846,7 +2257,7 @@ test('HLS failures log a bounded sanitized server-only diagnostic without exposi
   assert.equal(response.body.toString(), 'HLS unavailable');
   const failedLifecycle = JSON.parse((await request(port, { path: '/api/room?token=test-room-token' })).body).state.hls;
   assert.deepEqual({ ...failedLifecycle, selectionId: typeof failedLifecycle.selectionId }, {
-    status: 'failed', mediaId: media.id, audioTrackIndex: 1, subtitleTrackIndex: null, reason: 'failed', selectionId: 'string', route: 'full-transcode', videoMode: 'transcode', audioMode: 'transcode', subtitleMode: 'none', selectedEncoder: CPU_ENCODER, cacheHit: false
+    status: 'failed', mediaId: media.id, audioTrackIndex: 1, subtitleTrackIndex: null, subtitleSelectionMode: 'off', reason: 'failed', selectionId: 'string', route: 'full-transcode', videoMode: 'transcode', audioMode: 'transcode', subtitleMode: 'none', selectedEncoder: CPU_ENCODER, cacheHit: false
   });
   assert.equal(diagnostics.length, 1);
   assert.match(diagnostics[0], new RegExp(`media=${media.id} audioTrackIndex=1 subtitleTrackIndex=none class=failed`));
@@ -2236,14 +2647,14 @@ test('one-ahead resolves semantic audio and subtitle tracks across global indexe
     return room.oneAhead?.mediaId === second.id && room.oneAhead.status === 'ready';
   }, 'semantic next preparation did not complete');
   let room = JSON.parse((await request(port, { path: '/api/room?token=test-room-token' })).body).state;
-  assert.deepEqual(room.trackSelection, { audioTrackIndex: 1, subtitleTrackIndex: 2 }, 'preparing next must not alter the current selection');
+  assert.deepEqual(room.trackSelection, { audioTrackIndex: 1, subtitleTrackIndex: 2, subtitleMode: 'text' }, 'preparing next must not alter the current selection');
   assert.deepEqual(room.oneAhead, { status: 'ready', mediaId: second.id, audioTrackIndex: 7, subtitleTrackIndex: 9 });
   assert.deepEqual(deliveries, [{ media: 'first', audio: 1, subtitle: 2 }, { media: 'second', audio: 7, subtitle: 9 }]);
 
   const promoted = await roomCommand(port, { type: 'next' });
   room = JSON.parse(promoted.body).state;
   assert.equal(room.mediaId, second.id);
-  assert.deepEqual(room.trackSelection, { audioTrackIndex: 7, subtitleTrackIndex: 9 }, 'promotion must use next episode resolved indexes');
+  assert.deepEqual(room.trackSelection, { audioTrackIndex: 7, subtitleTrackIndex: 9, subtitleMode: 'text' }, 'promotion must use next episode resolved indexes');
   assert.equal(room.hls.status, 'ready');
   assert.equal(deliveries.length, 2, 'promotion must reuse the resolved prepared entry');
   await waitFor(async () => {
@@ -2648,17 +3059,17 @@ test('same-content restart resumes through append and reuses the completed cache
   t.after(() => fs.rmSync(cache, { recursive: true, force: true }));
   const source = Buffer.from('same-content-restart');
   const contentId = crypto.createHash('sha256').update(source).digest('hex');
-  const routeProfile = 'selected-track-routing-v1:full-transcode:transcode:transcode:none:selected-cmaf-x264-v1';
+  const routeProfile = 'selected-track-routing-v2:full-transcode:transcode:transcode:none:selected-cmaf-x264-v1:swdecode';
   const key = crypto.createHash('sha256').update(JSON.stringify({
     contentId, audioTrackIndex: 1, subtitleTrackIndex: null,
-    routing: routeProfile, topology: 'selected-muxed-cmaf-v2'
+    routing: routeProfile, topology: 'selected-muxed-cmaf-independent-2s-v3'
   })).digest('hex');
   const entry = path.join(cache, key);
   fs.mkdirSync(entry);
   fs.writeFileSync(path.join(entry, '.the-player-hls-cache-entry'), 'The Player persistent HLS cache storage\n');
-  fs.writeFileSync(path.join(entry, '.the-player-hls-cache-profile.json'), `${JSON.stringify({ contentId, audioTrackIndex: 1, subtitleTrackIndex: null, route: 'full-transcode', videoMode: 'transcode', audioMode: 'transcode', subtitleMode: 'none', encoder: 'libx264', topology: 'selected-muxed-cmaf-v2', routingVersion: 'selected-track-routing-v1' })}\n`);
-  fs.writeFileSync(path.join(entry, 'master.m3u8'), '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmedia_0.m3u8\n');
-  fs.writeFileSync(path.join(entry, 'media_0.m3u8'), '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:1,\nsegment_0.m4s\n#EXT-X-ENDLIST\n');
+  fs.writeFileSync(path.join(entry, '.the-player-hls-cache-profile.json'), `${JSON.stringify({ contentId, audioTrackIndex: 1, subtitleTrackIndex: null, route: 'full-transcode', videoMode: 'transcode', audioMode: 'transcode', subtitleMode: 'none', encoder: 'libx264', hardwareDecode: false, topology: 'selected-muxed-cmaf-independent-2s-v3', routingVersion: 'selected-track-routing-v2' })}\n`);
+  fs.writeFileSync(path.join(entry, 'master.m3u8'), '#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmedia_0.m3u8\n');
+  fs.writeFileSync(path.join(entry, 'media_0.m3u8'), '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:2,\nsegment_0.m4s\n#EXT-X-ENDLIST\n');
   fs.writeFileSync(path.join(entry, 'init.mp4'), 'init');
   fs.writeFileSync(path.join(entry, 'segment_0.m4s'), 'segment');
   let invocations = 0;
@@ -2691,14 +3102,14 @@ test('non-adjacent cached navigation publishes ready with a fresh generation bef
   const contentId = crypto.createHash('sha256').update(source).digest('hex');
   const key = crypto.createHash('sha256').update(JSON.stringify({
     contentId, audioTrackIndex: 1, subtitleTrackIndex: null,
-    routing: 'selected-track-routing-v1:full-transcode:transcode:transcode:none:selected-cmaf-x264-v1', topology: 'selected-muxed-cmaf-v2'
+    routing: 'selected-track-routing-v2:full-transcode:transcode:transcode:none:selected-cmaf-x264-v1:swdecode', topology: 'selected-muxed-cmaf-independent-2s-v3'
   })).digest('hex');
   const entry = path.join(cache, key);
   fs.mkdirSync(entry);
   fs.writeFileSync(path.join(entry, '.the-player-hls-cache-entry'), 'The Player persistent HLS cache storage\n');
-  fs.writeFileSync(path.join(entry, '.the-player-hls-cache-profile.json'), `${JSON.stringify({ contentId, audioTrackIndex: 1, subtitleTrackIndex: null, route: 'full-transcode', videoMode: 'transcode', audioMode: 'transcode', subtitleMode: 'none', encoder: 'libx264', topology: 'selected-muxed-cmaf-v2', routingVersion: 'selected-track-routing-v1' })}\n`);
-  fs.writeFileSync(path.join(entry, 'master.m3u8'), '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmedia_0.m3u8\n');
-  fs.writeFileSync(path.join(entry, 'media_0.m3u8'), '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:1,\nsegment_0.m4s\n#EXT-X-ENDLIST\n');
+  fs.writeFileSync(path.join(entry, '.the-player-hls-cache-profile.json'), `${JSON.stringify({ contentId, audioTrackIndex: 1, subtitleTrackIndex: null, route: 'full-transcode', videoMode: 'transcode', audioMode: 'transcode', subtitleMode: 'none', encoder: 'libx264', hardwareDecode: false, topology: 'selected-muxed-cmaf-independent-2s-v3', routingVersion: 'selected-track-routing-v2' })}\n`);
+  fs.writeFileSync(path.join(entry, 'master.m3u8'), '#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmedia_0.m3u8\n');
+  fs.writeFileSync(path.join(entry, 'media_0.m3u8'), '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:2,\nsegment_0.m4s\n#EXT-X-ENDLIST\n');
   fs.writeFileSync(path.join(entry, 'init.mp4'), 'init');
   fs.writeFileSync(path.join(entry, 'segment_0.m4s'), 'segment');
   let runs = 0;
@@ -2731,10 +3142,10 @@ test('non-adjacent cached navigation publishes ready with a fresh generation bef
 test('persistent cache rejects unsafe or incomplete manifest graphs and accepts only complete safe entries', async (t) => {
   const source = Buffer.from('cache-validation-source');
   const contentId = crypto.createHash('sha256').update(source).digest('hex');
-  const routeProfile = 'selected-track-routing-v1:full-transcode:transcode:transcode:none:selected-cmaf-x264-v1';
+  const routeProfile = 'selected-track-routing-v2:full-transcode:transcode:transcode:none:selected-cmaf-x264-v1:swdecode';
   const key = crypto.createHash('sha256').update(JSON.stringify({
     contentId, audioTrackIndex: 1, subtitleTrackIndex: null,
-    routing: routeProfile, topology: 'selected-muxed-cmaf-v2'
+    routing: routeProfile, topology: 'selected-muxed-cmaf-independent-2s-v3'
   })).digest('hex');
   const validFiles = {
     'master.m3u8': '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmedia_0.m3u8\n',
@@ -2759,7 +3170,7 @@ test('persistent cache rejects unsafe or incomplete manifest graphs and accepts 
     const entry = path.join(cache, key);
     fs.mkdirSync(entry);
     fs.writeFileSync(path.join(entry, '.the-player-hls-cache-entry'), 'The Player persistent HLS cache storage\n');
-    fs.writeFileSync(path.join(entry, '.the-player-hls-cache-profile.json'), `${JSON.stringify({ contentId, audioTrackIndex: 1, subtitleTrackIndex: null, route: 'full-transcode', videoMode: 'transcode', audioMode: 'transcode', subtitleMode: 'none', encoder: 'libx264', topology: 'selected-muxed-cmaf-v2', routingVersion: 'selected-track-routing-v1' })}\n`);
+    fs.writeFileSync(path.join(entry, '.the-player-hls-cache-profile.json'), `${JSON.stringify({ contentId, audioTrackIndex: 1, subtitleTrackIndex: null, route: 'full-transcode', videoMode: 'transcode', audioMode: 'transcode', subtitleMode: 'none', encoder: 'libx264', hardwareDecode: false, topology: 'selected-muxed-cmaf-independent-2s-v3', routingVersion: 'selected-track-routing-v2' })}\n`);
     for (const [file, content] of Object.entries(files)) fs.writeFileSync(path.join(entry, file), content);
     let invocations = 0;
     const publish = async (input, directory) => {
@@ -3092,7 +3503,9 @@ test('ffmpeg runner uses fixed argv and creates a master-compatible variant with
     assert.equal(call.args.includes('0:7'), true);
     assert.equal(call.args.includes('/safe/output/media_%v.m3u8'), true);
     assert.equal(call.args.includes('-master_pl_name'), true);
-    assert.equal(call.args.includes('temp_file'), true);
+    assert.equal(call.args.includes('temp_file+independent_segments'), true);
+    assert.deepEqual(call.args.slice(call.args.indexOf('-hls_time'), call.args.indexOf('-hls_time') + 2), ['-hls_time', '2']);
+    assert.deepEqual(call.args.slice(call.args.indexOf('-force_key_frames'), call.args.indexOf('-force_key_frames') + 4), ['-force_key_frames', 'expr:gte(t,n_forced*2)', '-sc_threshold', '0']);
     assert.equal(call.args.includes('-hls_fmp4_init_resend'), false);
     assert.equal(call.args.includes('libx264'), true);
     assert.equal(call.args[call.args.indexOf('-preset') + 1], 'veryfast');
@@ -3112,7 +3525,7 @@ test('ffmpeg runner uses fixed argv and creates a master-compatible variant with
   assert.deepEqual(withSubtitle.args.filter((arg) => /^-map$/.test(arg)).length, 3);
   assert.equal(withSubtitle.args.includes('0:9'), true);
   assert.equal(withSubtitle.args.some((arg) => arg.includes('s:0,sgroup:subs')), true);
-  assert.deepEqual(withSubtitle.args.slice(withSubtitle.args.indexOf('-c:v'), withSubtitle.args.indexOf('-f')), ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ac', '2', '-c:s', 'webvtt']);
+  assert.deepEqual(withSubtitle.args.slice(withSubtitle.args.indexOf('-c:v'), withSubtitle.args.indexOf('-f')), ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-force_key_frames', 'expr:gte(t,n_forced*2)', '-sc_threshold', '0', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ac', '2', '-c:s', 'webvtt']);
 });
 
 test('ffmpeg runner emits exact stream maps and copies only the selected compatible streams', async () => {
@@ -3241,7 +3654,7 @@ test('browser applies a subtitle-only draft with the sole embedded audio stream 
   );
   assert.equal(defaultEmbeddedAudioTrackIndex(state.items[0]), 7, 'the empty default option resolves the sole global audio index');
   await selectSharedTracks();
-  assert.deepEqual(calls, [{ type: 'selectTracks', audioTrackIndex: 7, subtitleTrackIndex: 9 }]);
+  assert.deepEqual(calls, [{ type: 'selectTracks', audioTrackIndex: 7, subtitleTrackIndex: 9, subtitleMode: 'text' }]);
 
   state.items[0].tracks.audio = [{ index: 1 }, { index: 7 }];
   elements.subtitleTrackSelect.value = '';
@@ -3326,10 +3739,10 @@ test('selected HLS subtitles use the protected aggregate overlay while native HL
   assert.deepEqual(selectedClient, { subtitleTrack: 0, subtitleDisplay: true }, 'selected rendition is activated natively');
   activateSelectedHlsSubtitle(selectedClient, null)();
   assert.deepEqual(selectedClient, { subtitleTrack: -1, subtitleDisplay: false }, 'subtitle-off disables native rendering');
-  assert.match(loader, /bindAggregateSubtitleOverlay\(sharedHlsSubtitleUrl\(item\.mediaId\), selection\.subtitleTrackIndex, client\);/);
-  assert.match(loader, /const disableNativeSubtitles = \(\) => \{[\s\S]*?client\.subtitleTrack = -1;[\s\S]*?client\.subtitleDisplay = false;/);
-  assert.match(loader, /client\.on\(window\.Hls\.Events\.MANIFEST_PARSED, \(\) => \{[\s\S]*?disableNativeSubtitles\(\);/);
-  assert.match(loader, /client\.on\(window\.Hls\.Events\.SUBTITLE_TRACKS_UPDATED, \(\) => \{[\s\S]*?disableNativeSubtitles\(\);/);
+  assert.match(loader, /\['text', 'ocr-text'\]\.includes\(subtitleMode\).*bindAggregateSubtitleOverlay\(sharedHlsSubtitleUrl\(item\.mediaId\), selection\.subtitleTrackIndex, client\);/);
+  assert.match(loader, /const configureSubtitles = \(\) => \{[\s\S]*?client\.subtitleTrack = -1;[\s\S]*?client\.subtitleDisplay = false;/);
+  assert.match(loader, /client\.on\(window\.Hls\.Events\.MANIFEST_PARSED, \(\) => \{[\s\S]*?configureSubtitles\(\);/);
+  assert.match(loader, /client\.on\(window\.Hls\.Events\.SUBTITLE_TRACKS_UPDATED, \(\) => \{[\s\S]*?configureSubtitles\(\);/);
   assert.match(app, /client\.on\(window\.Hls\.Events\.SUBTITLE_TRACKS_UPDATED, \(\) => \{[\s\S]*?reportSubtitleTrackDiagnostic\('rendition-update'/);
   assert.match(app, /function reportSubtitleTrackDiagnostic\(event, client, textTrack, count\) \{[\s\S]*?count:[\s\S]*?selectedIndex:[\s\S]*?subtitleDisplay:[\s\S]*?cueCount:[\s\S]*?activeCueCount:/);
   assert.doesNotMatch(app, /HLS subtitle track diagnostic[\s\S]{0,500}(?:url|token|path|text):/i);
@@ -3991,7 +4404,7 @@ test('manual target selection promotes a completed speculative plan without reen
   await waitFor(async () => starts === 2 && JSON.parse((await request(port, { path: '/api/room?token=test-room-token' })).body).state.oneAhead?.status === 'ready', 'speculative plan did not complete');
   const selected = await roomCommand(port, { type: 'select', mediaId: second.id });
   const room = JSON.parse(selected.body).state;
-  assert.deepEqual(room.trackSelection, { audioTrackIndex: 1, subtitleTrackIndex: null });
+  assert.deepEqual(room.trackSelection, { audioTrackIndex: 1, subtitleTrackIndex: null, subtitleMode: 'off' });
   assert.equal(room.hls.status, 'ready');
   assert.equal((await request(port, { path: `/hls/${second.id}/master.m3u8?token=test-room-token` })).status, 200);
   assert.equal(starts, 2, 'manual selection must reuse the completed speculative output');
@@ -4096,13 +4509,13 @@ test('three-item backward cache navigation retains the one-ahead runner without 
   t.after(() => fs.rmSync(cache, { recursive: true, force: true }));
   const firstSource = Buffer.from('first');
   const contentId = crypto.createHash('sha256').update(firstSource).digest('hex');
-  const key = crypto.createHash('sha256').update(JSON.stringify({ contentId, audioTrackIndex: 1, subtitleTrackIndex: null, routing: 'selected-track-routing-v1:full-transcode:transcode:transcode:none:selected-cmaf-x264-v1', topology: 'selected-muxed-cmaf-v2' })).digest('hex');
+  const key = crypto.createHash('sha256').update(JSON.stringify({ contentId, audioTrackIndex: 1, subtitleTrackIndex: null, routing: 'selected-track-routing-v2:full-transcode:transcode:transcode:none:selected-cmaf-x264-v1:swdecode', topology: 'selected-muxed-cmaf-independent-2s-v3' })).digest('hex');
   const cachedEntry = path.join(cache, key);
   fs.mkdirSync(cachedEntry);
   fs.writeFileSync(path.join(cachedEntry, '.the-player-hls-cache-entry'), 'The Player persistent HLS cache storage\n');
-  fs.writeFileSync(path.join(cachedEntry, '.the-player-hls-cache-profile.json'), `${JSON.stringify({ contentId, audioTrackIndex: 1, subtitleTrackIndex: null, route: 'full-transcode', videoMode: 'transcode', audioMode: 'transcode', subtitleMode: 'none', encoder: 'libx264', topology: 'selected-muxed-cmaf-v2', routingVersion: 'selected-track-routing-v1' })}\n`);
-  fs.writeFileSync(path.join(cachedEntry, 'master.m3u8'), '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmedia_0.m3u8\n');
-  fs.writeFileSync(path.join(cachedEntry, 'media_0.m3u8'), '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:1,\nsegment_0.m4s\n#EXT-X-ENDLIST\n');
+  fs.writeFileSync(path.join(cachedEntry, '.the-player-hls-cache-profile.json'), `${JSON.stringify({ contentId, audioTrackIndex: 1, subtitleTrackIndex: null, route: 'full-transcode', videoMode: 'transcode', audioMode: 'transcode', subtitleMode: 'none', encoder: 'libx264', hardwareDecode: false, topology: 'selected-muxed-cmaf-independent-2s-v3', routingVersion: 'selected-track-routing-v2' })}\n`);
+  fs.writeFileSync(path.join(cachedEntry, 'master.m3u8'), '#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmedia_0.m3u8\n');
+  fs.writeFileSync(path.join(cachedEntry, 'media_0.m3u8'), '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:2,\nsegment_0.m4s\n#EXT-X-ENDLIST\n');
   fs.writeFileSync(path.join(cachedEntry, 'init.mp4'), 'init');
   fs.writeFileSync(path.join(cachedEntry, 'segment_0.m4s'), 'segment');
   const publish = async (input, directory) => {
@@ -4575,4 +4988,174 @@ test('deferred C preserves a visible one-ahead lifecycle while B hands off its r
   // “Preparing next” badge. C replaces B only when its runner is invoked.
   assert.doesNotMatch(server, /if \(canAdmitDeferred\) \{[\s\S]*?delete nextState\.oneAhead;[\s\S]*?updateState\(nextState\);/);
   assert.match(server, /entry\.runnerStarted = true;[\s\S]*?if \(speculative\) updateOneAheadLifecycle\(entry, 'preparing'\);/, 'C publishes preparing only after its runner starts');
+});
+
+test('SeConv OCR runner extracts the exact global PGS stream and uses portable Tesseract Spanish OCR', async (t) => {
+  const calls = [];
+  const outputDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'reproductor-ocr-runner-'));
+  const runtimeRoot = path.join(outputDirectory, 'runtime');
+  t.after(() => fs.rmSync(outputDirectory, { recursive: true, force: true }));
+  const runner = createPgsOcrRunner({
+    ffmpegCommand: 'ffmpeg-local', seconvCommand: 'seconv-local', runtimeRoot,
+    environment: { PATH: 'development-bin', TESSDATA_PREFIX: 'development-tessdata', KEEP: 'yes' },
+    exists: (candidate) => candidate === path.join(runtimeRoot, 'tesseract.exe'),
+    spawnProcess(command, args, options) {
+      calls.push({ command, args, options });
+      const child = new EventEmitter(); child.kill = () => {};
+      process.nextTick(() => {
+        if (command === 'seconv-local') fs.writeFileSync(path.join(outputDirectory, 'subtitles.srt'), '1\n00:00:00,000 --> 00:00:01,000\nOCR text\n');
+        child.emit('close', 0);
+      });
+      return child;
+    }
+  });
+  await runner(path.join(outputDirectory, 'source.mkv'), outputDirectory, 14);
+  assert.deepEqual(calls[0].args, ['-y', '-v', 'error', '-i', path.join(outputDirectory, 'source.mkv'), '-map', '0:14', '-c:s', 'copy', path.join(outputDirectory, 'selected.sup')]);
+  assert.deepEqual(calls[1].args, [path.join(outputDirectory, 'selected.sup'), 'subrip', '--ocr-engine:tesseract', '--ocr-language:spa', `--output-folder:${outputDirectory}`, '--output-filename:subtitles.srt', '--overwrite', '--json']);
+  assert.equal(calls[1].options.env.PATH, `${runtimeRoot}${path.delimiter}development-bin`);
+  assert.equal(calls[1].options.env.TESSDATA_PREFIX, path.join(runtimeRoot, 'tessdata'));
+  assert.equal(calls[1].options.env.KEEP, 'yes');
+  await runner(path.join(outputDirectory, 'source.mkv'), outputDirectory, 15, 'dvd_subtitle');
+  assert.deepEqual(calls[2].args, ['-y', '-v', 'error', '-i', path.join(outputDirectory, 'source.mkv'), '-map', '0:15', '-c:s', 'copy', '-f', 'vobsub', path.join(outputDirectory, 'selected.idx')]);
+  assert.deepEqual(calls[3].args, [path.join(outputDirectory, 'selected.idx'), 'subrip', '--ocr-engine:tesseract', '--ocr-language:spa', `--output-folder:${outputDirectory}`, '--output-filename:subtitles.srt', '--overwrite', '--json']);
+
+  const developmentCalls = [];
+  const developmentRunner = createPgsOcrRunner({
+    ffmpegCommand: 'ffmpeg-local', seconvCommand: 'seconv-local', runtimeRoot,
+    environment: { PATH: 'development-bin', TESSDATA_PREFIX: 'development-tessdata' }, exists: () => false,
+    spawnProcess(command, args, options) {
+      developmentCalls.push({ command, args, options });
+      const child = new EventEmitter(); child.kill = () => {};
+      process.nextTick(() => child.emit('close', 0));
+      return child;
+    }
+  });
+  await developmentRunner(path.join(outputDirectory, 'source.mkv'), outputDirectory, 16);
+  assert.deepEqual(developmentCalls[1].options.env, { PATH: 'development-bin', TESSDATA_PREFIX: 'development-tessdata' });
+});
+
+test('SeConv OCR runner rejects unsupported bitmap codecs and terminates timed-out process trees', async () => {
+  let treePid = null;
+  const runner = createPgsOcrRunner({
+    ffmpegCommand: 'ffmpeg-local', seconvCommand: 'seconv-local', timeoutMs: 5, platform: 'win32',
+    killProcessTree: (pid) => { treePid = pid; },
+    spawnProcess() {
+      const child = new EventEmitter();
+      child.pid = 1234; child.stderr = new PassThrough(); child.kill = () => {};
+      return child;
+    }
+  });
+  await assert.rejects(runner('/safe/source.mkv', '/safe/output', 9, 'dvb_subtitle'), /unsupported OCR subtitle codec/i);
+  await assert.rejects(runner('/safe/source.mkv', '/safe/output', 9, 'hdmv_pgs_subtitle'), /timed out/i);
+  assert.equal(treePid, 1234);
+});
+
+test('OCR cue postprocessing removes only orphan closing quotes before terminal question or exclamation punctuation', () => {
+  assert.equal(normalizeOcrSrtCues('1\n00:00:00,000 --> 00:00:01,000\ncafé”?\n'), '1\n00:00:00,000 --> 00:00:01,000\ncafé?\n');
+  assert.equal(normalizeOcrSrtCues('1\n00:00:00,000 --> 00:00:01,000\n¡café"!\n'), '1\n00:00:00,000 --> 00:00:01,000\n¡café!\n');
+  assert.equal(normalizeOcrSrtCues('1\n00:00:00,000 --> 00:00:01,000\n“¿Vienes?”\n'), '1\n00:00:00,000 --> 00:00:01,000\n“¿Vienes?”\n');
+  assert.equal(normalizeOcrSrtCues('1\n00:00:00,000 --> 00:00:01,000\n"¿Vienes?"\n'), '1\n00:00:00,000 --> 00:00:01,000\n"¿Vienes?"\n');
+  assert.equal(normalizeOcrSrtCues('1\n00:00:00,000 --> 00:00:01,000\n3,14 y 1.000\n'), '1\n00:00:00,000 --> 00:00:01,000\n3,14 y 1.000\n');
+});
+
+test('OCR SRT validation rejects malformed and oversized generated output', () => {
+  assert.equal(validSrt('1\n00:00:00,000 --> 00:00:01,000\nValid\n'), true);
+  assert.equal(validSrt('not an SRT'), false);
+  assert.equal(validSrt(`1\n00:00:00,000 --> 00:00:01,000\n${'x'.repeat(8 * 1024 * 1024)}\n`), false);
+});
+
+test('OCR failures log only a bounded sanitized diagnostic', async (t) => {
+  const diagnostics = [];
+  const { port } = await startFixture(t, {
+    hlsReadinessTimeoutMs: 25,
+    diagnosticLogger: (line) => diagnostics.push(line),
+    ffprobeRunner: async () => ({ streams: [
+      { index: 0, codec_type: 'video', codec_name: 'h264', pix_fmt: 'yuv420p', field_order: 'progressive' },
+      { index: 1, codec_type: 'audio', codec_name: 'aac', profile: 'LC', channels: 2 },
+      { index: 9, codec_type: 'subtitle', codec_name: 'hdmv_pgs_subtitle' }
+    ] }),
+    ocrRunner: async () => { throw Object.assign(new Error('OCR failed'), { ocrStderrTail: `Bearer private-token C:\\private\\source.mkv ${'x'.repeat(6000)}` }); }
+  });
+  const media = JSON.parse((await rawUpload(port, 'pgs.mkv', Buffer.from('diagnostic-content'))).body).media;
+  await replaceLibrary(port, [media.id]);
+  await roomCommand(port, { type: 'selectTracks', audioTrackIndex: 1, subtitleTrackIndex: 9, subtitleMode: 'ocr-text' });
+  await waitFor(() => diagnostics.some((line) => line.startsWith(`OCR failure media=${media.id} subtitleTrackIndex=9 stderr=`)), 'OCR failure was not logged');
+  await roomCommand(port, { type: 'selectTracks', audioTrackIndex: 1, subtitleTrackIndex: null });
+  const diagnostic = diagnostics.find((line) => line.startsWith(`OCR failure media=${media.id} subtitleTrackIndex=9 stderr=`));
+  assert.ok(diagnostic);
+  assert.ok(Buffer.byteLength(diagnostic) <= 4300);
+  assert.doesNotMatch(diagnostic, /private-token|private\\source/i);
+});
+
+test('OCR HLS cache profile is bound to the OCR profile revision', () => {
+  const media = { contentId: 'a'.repeat(64) };
+  const selection = { audioTrackIndex: 1, subtitleTrackIndex: 9, subtitleMode: 'ocr-text' };
+  const route = { mode: 'copy', video: 'copy', audio: 'copy', subtitle: 'webvtt' };
+  const profile = cacheProfileRecord(media, selection, route, CPU_ENCODER);
+  assert.equal(profile.ocrProfile, 'seconv-tesseract-spa-v2-quote-postprocess');
+  assert.notEqual(hlsCacheKey(media, selection, route, CPU_ENCODER), hlsCacheKey(media, { ...selection, subtitleMode: 'text' }, route, CPU_ENCODER));
+  const withoutOcr = cacheProfileRecord(media, { audioTrackIndex: 1, subtitleTrackIndex: null, subtitleMode: 'off' }, { ...route, subtitle: 'none' }, CPU_ENCODER);
+  assert.equal(withoutOcr.ocrProfile, null, 'HLS without OCR has no OCR revision and remains independently reusable');
+});
+
+test('integrated PGS OCR deduplicates a selected global stream and delivers it as external WebVTT', async (t) => {
+  let ocrCalls = 0;
+  const deliveries = [];
+  const decodeProbes = [];
+  const { port } = await startFixture(t, {
+    ffprobeRunner: async (filePath) => filePath.endsWith('init.mp4') ? ({ streams: [
+      { index: 0, codec_type: 'video', codec_name: 'h264' },
+      { index: 1, codec_type: 'audio', codec_name: 'aac' }
+    ] }) : ({ streams: [
+      { index: 0, codec_type: 'video', codec_name: 'hevc', pix_fmt: 'yuv420p10le', field_order: 'progressive' },
+      { index: 1, codec_type: 'audio', codec_name: 'aac', profile: 'LC', channels: 2 },
+      { index: 9, codec_type: 'subtitle', codec_name: 'hdmv_pgs_subtitle' }
+    ] }),
+    encoderManager: new EncoderManager({
+      probe: async (encoder) => encoder === 'h264_nvenc',
+      hardwareDecodeProbe: async (...args) => { decodeProbes.push(args); return true; }
+    }),
+    ocrRunner: async (_input, outputDirectory, streamIndex) => {
+      ocrCalls += 1;
+      assert.equal(streamIndex, 9, 'OCR receives the selected global subtitle stream index');
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      fs.writeFileSync(path.join(outputDirectory, 'subtitles.srt'), '1\n00:00:00,000 --> 00:00:01,000\nOCR text\n');
+    },
+    ffmpegRunner: async (_input, outputDirectory, delivery) => {
+      deliveries.push(delivery);
+      fs.writeFileSync(path.join(outputDirectory, 'master.m3u8'), '#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",URI="subtitle_0.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=1000,SUBTITLES="subs"\nmedia_0.m3u8\n');
+      fs.writeFileSync(path.join(outputDirectory, 'media_0.m3u8'), '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:1,\nsegment_0.m4s\n#EXT-X-ENDLIST\n');
+      fs.writeFileSync(path.join(outputDirectory, 'subtitle_0.m3u8'), '#EXTM3U\n#EXTINF:1,\nsubtitle_0.vtt\n#EXTINF:1,\nsubtitle_1.vtt\n#EXT-X-ENDLIST\n');
+      fs.writeFileSync(path.join(outputDirectory, 'init.mp4'), 'init');
+      fs.writeFileSync(path.join(outputDirectory, 'segment_0.m4s'), 'segment');
+      fs.writeFileSync(path.join(outputDirectory, 'subtitle_0.vtt'), 'WEBVTT\n\n00:00.000 --> 00:01.000\nOCR text first cue\n');
+      fs.writeFileSync(path.join(outputDirectory, 'subtitle_1.vtt'), 'WEBVTT\n\n00:00.000 --> 00:01.000\nOCR text second cue\n');
+    }
+  });
+  const media = JSON.parse((await rawUpload(port, 'pgs.mkv', Buffer.from('pgs-content'))).body).media;
+  await replaceLibrary(port, [media.id]);
+  assert.equal((await roomCommand(port, { type: 'selectTracks', audioTrackIndex: 1, subtitleTrackIndex: 9, subtitleMode: 'ocr-text' })).status, 200);
+  const [first, second] = await Promise.all([
+    request(port, { path: `/hls/${media.id}/master.m3u8?token=test-room-token` }),
+    request(port, { path: `/hls/${media.id}/master.m3u8?token=test-room-token` })
+  ]);
+  assert.equal(first.status, 200); assert.equal(second.status, 200);
+  assert.equal(ocrCalls, 1, 'concurrent HLS admission runs OCR once');
+  assert.equal((await roomCommand(port, { type: 'selectTracks', audioTrackIndex: 1, subtitleTrackIndex: null })).status, 200);
+  assert.equal((await roomCommand(port, { type: 'selectTracks', audioTrackIndex: 1, subtitleTrackIndex: 9, subtitleMode: 'ocr-text' })).status, 200);
+  assert.equal((await request(port, { path: `/hls/${media.id}/master.m3u8?token=test-room-token` })).status, 200);
+  assert.equal(ocrCalls, 1, 'same content, stream, and profile reuse the validated OCR cache');
+  assert.equal(deliveries.length, 2);
+  assert.equal(deliveries[0].route.subtitle, 'webvtt');
+  assert.equal(deliveries[0].hardwareDecode, true);
+  assert.equal(deliveries[0].hardwareDecodeBackend, 'd3d11va-nvenc-nv12');
+  assert.deepEqual(decodeProbes[0].slice(0, 1).concat(decodeProbes[0].at(-1)), ['h264_nvenc', 'd3d11va-nvenc-nv12']);
+  assert.match(deliveries[0].ocrSubtitlePath, /subtitles\.srt$/);
+  const subtitleResponse = await request(port, { path: `/hls/${media.id}/subtitles.vtt?token=test-room-token` });
+  assert.equal(subtitleResponse.status, 200, 'OCR uses the protected aggregate WebVTT endpoint');
+  assert.match(subtitleResponse.body.toString(), /OCR text first cue/);
+  assert.match(subtitleResponse.body.toString(), /OCR text second cue/, 'OCR aggregate contains cues from later subtitle segments');
+  const app = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  assert.match(app, /ocr-text/);
+  assert.match(app, /\['text', 'ocr-text'\]\.includes\(subtitleMode\).*bindAggregateSubtitleOverlay/);
 });
