@@ -51,8 +51,8 @@ const HLS_CACHE_OWNER_FILE = '.the-player-hls-cache-owner';
 const HLS_CACHE_OWNER_LINE = 'The Player persistent HLS cache storage';
 const HLS_CACHE_ENTRY_MARKER = '.the-player-hls-cache-entry';
 const HLS_CACHE_PROFILE_FILE = '.the-player-hls-cache-profile.json';
-const HLS_TOPOLOGY_VERSION = 'selected-muxed-cmaf-v2';
-const HLS_ROUTING_VERSION = 'selected-track-routing-v1';
+const HLS_TOPOLOGY_VERSION = 'selected-muxed-cmaf-independent-2s-v3';
+const HLS_ROUTING_VERSION = 'selected-track-routing-v2';
 // Subtitle placement is a browser-DOM delivery policy. Bump this revision so
 // legacy caches whose generated cues were rewritten for native rendering are
 // regenerated rather than being mistaken for authored cue settings.
@@ -60,6 +60,8 @@ const HLS_SUBTITLE_POSITIONING_VERSION = 6;
 const CPU_ENCODER = 'libx264';
 const SAFE_ROUTE_MODES = new Set(['copy', 'audio-transcode', 'video-transcode', 'full-transcode']);
 const SAFE_STREAM_MODES = new Set(['copy', 'transcode']);
+const QHD_RENDITION = 'qhd-1440p';
+const SAFE_HLS_RENDITIONS = new Set([QHD_RENDITION]);
 const GPU_ENCODERS = Object.freeze(['h264_nvenc', 'h264_qsv', 'h264_amf']);
 const ENCODER_ORDER = Object.freeze([...GPU_ENCODERS, CPU_ENCODER]);
 const SAFE_ENCODERS = new Set(ENCODER_ORDER);
@@ -73,6 +75,7 @@ const SAFE_HLS_FAILURE_REASONS = new Set(['unavailable', 'output-failed', 'job-t
 // Startup readiness remains short and independent from the full VOD encode.
 // A duration-aware allowance tolerates slow software H.264 transcodes, while
 // the 12-hour ceiling still terminates a hung encoder even without FFprobe data.
+const HLS_SEGMENT_SECONDS = 2;
 const HLS_VOD_JOB_MIN_TIMEOUT_MS = 30 * 60_000;
 const HLS_VOD_JOB_DURATION_MULTIPLIER = 10;
 const HLS_VOD_JOB_SLACK_MS = 15 * 60_000;
@@ -81,10 +84,16 @@ const HLS_READINESS_TIMEOUT_MS = 120_000;
 const HLS_READINESS_POLL_MS = 100;
 const HLS_ARTIFACT_RETRY_TIMEOUT_MS = 2_000;
 const HLS_ARTIFACT_RETRY_POLL_MS = 50;
+const SSE_HEARTBEAT_MS = 15_000;
+const SHARED_PLAYBACK_START_LEAD_MS = 500;
 // A completed selected VOD gets one protected, same-origin subtitle document.
 // Refuse oversize input rather than truncating cues or exposing partial output.
 const MAX_AGGREGATE_SUBTITLE_BYTES = 32 * 1024 * 1024;
 const TEXT_SUBTITLE_CODECS = new Set(['ass', 'ssa', 'subrip', 'srt', 'webvtt', 'mov_text', 'text', 'ttml']);
+const OCR_SUBTITLE_CODECS = new Set(['hdmv_pgs_subtitle', 'dvd_subtitle']);
+const SUBTITLE_MODES = new Set(['off', 'text', 'ocr-text']);
+const OCR_PROFILE = 'seconv-tesseract-spa-v2-quote-postprocess';
+const OCR_MAX_SRT_BYTES = 8 * 1024 * 1024;
 const TRACK_DISPOSITION_FLAGS = Object.freeze(['default', 'forced', 'hearing_impaired', 'visual_impaired']);
 const NORMALIZED_TRACK_LANGUAGES = new Map([['eng', 'en'], ['en', 'en'], ['spa', 'es'], ['es', 'es']]);
 
@@ -297,16 +306,39 @@ function resolveSemanticTrack(sourceTrack, targetTracks) {
   return candidates.length === 1 ? candidates[0] : null;
 }
 
+function subtitleModeForTrack(track) {
+  return TEXT_SUBTITLE_CODECS.has(track?.codec) ? 'text' : null;
+}
+
+function trackSupportsSubtitleMode(track, mode) {
+  if (TEXT_SUBTITLE_CODECS.has(track?.codec)) return mode === 'text';
+  return mode === 'ocr-text' && OCR_SUBTITLE_CODECS.has(track?.codec);
+}
+
+function hlsRendition(selection) {
+  return selection?.rendition === QHD_RENDITION ? QHD_RENDITION : 'source';
+}
+
+function normalizedSubtitleSelection(selection, media = null) {
+  const index = selection?.subtitleTrackIndex;
+  if (index === null) return { subtitleTrackIndex: null, subtitleMode: 'off' };
+  const track = media?.tracks?.subtitles?.find((candidate) => candidate.index === index);
+  const mode = selection && Object.hasOwn(selection, 'subtitleMode') ? selection.subtitleMode : subtitleModeForTrack(track);
+  return Number.isSafeInteger(index) && SUBTITLE_MODES.has(mode) ? { subtitleTrackIndex: index, subtitleMode: mode } : null;
+}
+
 function resolveSemanticTrackSelection(sourceMedia, targetMedia, selection) {
   if (sourceMedia?.tracks?.status !== 'available' || targetMedia?.tracks?.status !== 'available' || !Number.isSafeInteger(selection?.audioTrackIndex)) return null;
   const sourceAudio = sourceMedia.tracks.audio.find((track) => track.index === selection.audioTrackIndex);
   const audio = resolveSemanticTrack(sourceAudio, targetMedia.tracks.audio);
   if (!audio) return null;
-  if (selection.subtitleTrackIndex === null) return { audioTrackIndex: audio.index, subtitleTrackIndex: null };
-  const sourceSubtitle = sourceMedia.tracks.subtitles.find((track) => track.index === selection.subtitleTrackIndex && TEXT_SUBTITLE_CODECS.has(track.codec));
+  const subtitleSelection = normalizedSubtitleSelection(selection, sourceMedia);
+  if (!subtitleSelection) return null;
+  if (subtitleSelection.subtitleTrackIndex === null) return { audioTrackIndex: audio.index, ...subtitleSelection, ...(selection?.rendition === QHD_RENDITION ? { rendition: QHD_RENDITION } : {}) };
+  const sourceSubtitle = sourceMedia.tracks.subtitles.find((track) => track.index === subtitleSelection.subtitleTrackIndex && trackSupportsSubtitleMode(track, subtitleSelection.subtitleMode));
   const subtitle = resolveSemanticTrack(sourceSubtitle, targetMedia.tracks.subtitles);
-  return subtitle && TEXT_SUBTITLE_CODECS.has(subtitle.codec)
-    ? { audioTrackIndex: audio.index, subtitleTrackIndex: subtitle.index }
+  return subtitle && trackSupportsSubtitleMode(subtitle, subtitleSelection.subtitleMode)
+    ? { audioTrackIndex: audio.index, subtitleTrackIndex: subtitle.index, subtitleMode: subtitleSelection.subtitleMode, ...(selection?.rendition === QHD_RENDITION ? { rendition: QHD_RENDITION } : {}) }
     : null;
 }
 
@@ -470,6 +502,18 @@ function normalizeConversionProgress({ outTimeUs, durationSeconds, elapsedSecond
   return progress;
 }
 
+const D3D11VA_NVENC_NV12_BACKEND = 'd3d11va-nvenc-nv12';
+
+function hardwareDecodeArgs(encoder, backend = null) {
+  if (backend === D3D11VA_NVENC_NV12_BACKEND && encoder === 'h264_nvenc') return ['-hwaccel', 'd3d11va', '-hwaccel_output_format', 'd3d11'];
+  switch (encoder) {
+    case 'h264_nvenc': return ['-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda'];
+    case 'h264_qsv': return ['-hwaccel', 'qsv', '-hwaccel_output_format', 'qsv'];
+    case 'h264_amf': return ['-hwaccel', 'd3d11va', '-hwaccel_output_format', 'd3d11'];
+    default: return null;
+  }
+}
+
 function encoderVideoArgs(encoder) {
   switch (encoder) {
     case 'h264_nvenc': return ['-c:v', encoder, '-preset', 'p4', '-cq', '22'];
@@ -477,6 +521,100 @@ function encoderVideoArgs(encoder) {
     case 'h264_amf': return ['-c:v', encoder, '-quality', 'speed', '-rc', 'cqp', '-qp_i', '22', '-qp_p', '22'];
     default: return ['-c:v', CPU_ENCODER, '-preset', 'veryfast', '-crf', '22'];
   }
+}
+
+function independentHlsBoundaryArgs(encoder) {
+  const forcedKeyframes = ['-force_key_frames', `expr:gte(t,n_forced*${HLS_SEGMENT_SECONDS})`];
+  // libx264 and NVENC otherwise insert scene-cut keyframes ahead of the forced
+  // cadence. NVENC additionally needs forced keyframes promoted to IDR frames.
+  if (encoder === 'h264_nvenc') return [...forcedKeyframes, '-forced-idr', '1', '-no-scenecut', '1'];
+  if (encoder === CPU_ENCODER) return [...forcedKeyframes, '-sc_threshold', '0'];
+  return forcedKeyframes;
+}
+
+function normalizeOcrSrtCues(value) {
+  if (typeof value !== 'string') return value;
+  return value.split(/(\r?\n)/).map((line) => line.replace(/(["”’])(?=[?!]+\s*$)/g, (_match, quote, offset, source) => {
+    const pairs = quote === '"' ? ['"', '"'] : quote === '”' ? ['“', '”'] : ['‘', '’'];
+    const prefix = source.slice(0, offset);
+    const openings = [...prefix].filter((character) => character === pairs[0]).length;
+    const closings = [...prefix].filter((character) => character === pairs[1]).length;
+    // Keep a quote that closes an opening quote in the same cue line. Removing
+    // an ambiguous quote is worse than retaining an OCR artifact.
+    return pairs[0] === pairs[1] ? (openings % 2 === 1 ? quote : '') : (openings > closings ? quote : '');
+  })).join('');
+}
+
+function validSrt(value) {
+  if (typeof value !== 'string' || Buffer.byteLength(value) === 0 || Buffer.byteLength(value) > OCR_MAX_SRT_BYTES || /\0/.test(value)) return false;
+  const cues = value.replace(/^\uFEFF/, '').trim().split(/\r?\n\r?\n/);
+  return cues.length > 0 && cues.every((cue) => /^(?:\d+\r?\n)?(?:\d{2}:)?\d{2}:\d{2},\d{3}\s+-->\s+(?:\d{2}:)?\d{2}:\d{2},\d{3}(?:\r?\n|$)/.test(cue));
+}
+
+function killWindowsProcessTree(pid, spawnProcess = spawn) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return;
+  try { spawnProcess('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { shell: false, stdio: 'ignore' }); } catch {}
+}
+
+function createPgsOcrRunner({
+  ffmpegCommand = resolveMediaCommand('ffmpeg'),
+  seconvCommand = path.resolve(__dirname, '..', 'runtime', 'seconv.exe'),
+  runtimeRoot = path.resolve(__dirname, '..', 'runtime'),
+  environment = process.env,
+  exists = fs.existsSync,
+  spawnProcess = spawn,
+  timeoutMs = 30 * 60_000,
+  platform = process.platform,
+  killProcessTree = killWindowsProcessTree,
+  setTimeoutFn = setTimeout,
+  clearTimeoutFn = clearTimeout
+} = {}) {
+  const portableTesseract = path.join(runtimeRoot, 'tesseract.exe');
+  // The portable bundle gives SeConv both the executable and its Spanish model.
+  // Development intentionally preserves the caller environment so a locally
+  // installed Tesseract (and its configured tessdata) remains usable.
+  const pathKey = Object.keys(environment).find((key) => key.toUpperCase() === 'PATH') || 'PATH';
+  const seconvEnvironment = exists(portableTesseract)
+    ? { ...environment, [pathKey]: [runtimeRoot, environment[pathKey]].filter(Boolean).join(path.delimiter), TESSDATA_PREFIX: path.join(runtimeRoot, 'tessdata') }
+    : environment;
+  const stop = (child) => {
+    if (platform === 'win32' && Number.isSafeInteger(child?.pid) && typeof killProcessTree === 'function') {
+      try { killProcessTree(child.pid); } catch {}
+    } else {
+      try { child?.kill('SIGTERM'); } catch {}
+    }
+  };
+  const run = (command, args, cwd, environment) => new Promise((resolve, reject) => {
+    let child;
+    let timer;
+    let settled = false;
+    let stderrTail = '';
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeoutFn(timer);
+      if (error) reject(error); else resolve();
+    };
+    const failure = (message) => Object.assign(new Error(message), { ocrStderrTail: stderrTail });
+    try { child = spawnProcess(command, args, { cwd, shell: false, stdio: ['ignore', 'ignore', 'pipe'], ...(environment ? { env: environment } : {}) }); } catch { finish(failure('OCR tool unavailable')); return; }
+    timer = setTimeoutFn(() => { stop(child); finish(failure('OCR conversion timed out')); }, timeoutMs);
+    child.once('error', () => finish(failure('OCR tool unavailable')));
+    if (child.stderr?.on) {
+      child.stderr.on('error', () => finish(failure('OCR output failed')));
+      child.stderr.on('data', (chunk) => { stderrTail = `${stderrTail}${sanitizeFfmpegDiagnostic(chunk)}`.slice(-MAX_FFMPEG_DIAGNOSTIC_TAIL_BYTES); });
+    }
+    child.once('close', (code) => finish(code === 0 ? null : failure('OCR conversion failed')));
+  });
+  return async (inputPath, outputDirectory, subtitleTrackIndex, subtitleCodec = 'hdmv_pgs_subtitle') => {
+    if (!path.isAbsolute(inputPath) || !path.isAbsolute(outputDirectory) || !Number.isSafeInteger(subtitleTrackIndex) || subtitleTrackIndex < 0) throw new Error('Invalid OCR input');
+    if (!OCR_SUBTITLE_CODECS.has(subtitleCodec)) throw new Error('Unsupported OCR subtitle codec');
+    const imagePath = path.join(outputDirectory, subtitleCodec === 'dvd_subtitle' ? 'selected.idx' : 'selected.sup');
+    const extractionArgs = subtitleCodec === 'dvd_subtitle'
+      ? ['-y', '-v', 'error', '-i', inputPath, '-map', `0:${subtitleTrackIndex}`, '-c:s', 'copy', '-f', 'vobsub', imagePath]
+      : ['-y', '-v', 'error', '-i', inputPath, '-map', `0:${subtitleTrackIndex}`, '-c:s', 'copy', imagePath];
+    await run(ffmpegCommand, extractionArgs, outputDirectory);
+    await run(seconvCommand, [imagePath, 'subrip', '--ocr-engine:tesseract', '--ocr-language:spa', `--output-folder:${outputDirectory}`, '--output-filename:subtitles.srt', '--overwrite', '--json'], outputDirectory, seconvEnvironment);
+  };
 }
 
 function createFfmpegRunner({
@@ -499,30 +637,55 @@ function createFfmpegRunner({
       const subtitleTrack = delivery.subtitleTrack || (Number.isSafeInteger(delivery.subtitleTrackIndex) ? { index: delivery.subtitleTrackIndex } : null);
       // The default retains the standalone runner's conservative historic
       // behavior; server delivery always supplies an explicit route.
-      const route = delivery.route || { video: 'transcode', audio: 'transcode' };
+      const route = { video: 'transcode', audio: 'transcode', ...(delivery.route || {}) };
+      const subtitleMode = route.subtitle || (subtitleTrack ? 'webvtt' : 'none');
+      const qhd = delivery?.rendition === QHD_RENDITION;
+      const qhdSoftwareFilter = 'scale=2560:1440:force_original_aspect_ratio=decrease,pad=2560:1440:(ow-iw)/2:(oh-ih)/2:color=black';
+      const qhdCudaFilter = 'scale_cuda=2560:1440:force_original_aspect_ratio=decrease:format=nv12,pad_cuda=2560:1440:(ow-iw)/2:(oh-ih)/2:color=black';
+      const ocrSubtitlePath = typeof delivery?.ocrSubtitlePath === 'string' && path.isAbsolute(delivery.ocrSubtitlePath)
+        ? delivery.ocrSubtitlePath
+        : null;
       if (!Number.isSafeInteger(videoTrack?.index) || videoTrack.index < 0 || !Number.isSafeInteger(audioTrack?.index) || audioTrack.index < 0
-        || !SAFE_STREAM_MODES.has(route.video) || !SAFE_STREAM_MODES.has(route.audio)) throw new Error('HLS requires selected video and audio tracks');
-      const args = ['-y', '-v', 'error', '-nostats', '-progress', 'pipe:1', '-i', inputPath, '-map', `0:${videoTrack.index}`, '-map', `0:${audioTrack.index}`];
-      if (subtitleTrack) args.push('-map', `0:${subtitleTrack.index}`);
+        || !SAFE_STREAM_MODES.has(route.video) || !SAFE_STREAM_MODES.has(route.audio) || !['none', 'webvtt'].includes(subtitleMode)) throw new Error('HLS requires selected compatible tracks');
+      const decoderArgs = delivery?.hardwareDecode === true ? hardwareDecodeArgs(delivery?.encoder, delivery?.hardwareDecodeBackend) : null;
+      // The RTX-validated OCR route downloads D3D11 P010 frames before a
+      // software NV12 conversion; do not substitute scale_d3d11, which failed
+      // to create a texture on the validated machine.
+      const d3d11NvencDownload = delivery?.hardwareDecodeBackend === D3D11VA_NVENC_NV12_BACKEND && Boolean(decoderArgs);
+      // CUDA-decoded P010 frames cannot be implicitly converted by a software
+      // `-pix_fmt yuv420p` stage. Convert to H.264's NV12 format on-device.
+      const cudaVideoConversion = Boolean(decoderArgs && !d3d11NvencDownload && route.video === 'transcode' && delivery?.encoder === 'h264_nvenc');
+      const args = ['-y', '-v', 'error', '-nostats', '-progress', 'pipe:1', ...(decoderArgs || []), '-i', inputPath];
+      if (ocrSubtitlePath) args.push('-i', ocrSubtitlePath);
+      if (d3d11NvencDownload) args.push('-filter_complex', `[0:${videoTrack.index}]hwdownload,format=p010le,format=nv12${qhd ? `,${qhdSoftwareFilter}` : ''}[v]`, '-map', '[v]');
+      else if (cudaVideoConversion) args.push('-filter_complex', `[0:${videoTrack.index}]${qhd ? qhdCudaFilter : 'scale_cuda=format=nv12'}[v]`, '-map', '[v]');
+      else if (qhd) args.push('-filter_complex', `[0:${videoTrack.index}]${qhdSoftwareFilter}[v]`, '-map', '[v]');
+      else args.push('-map', `0:${videoTrack.index}`);
+      args.push('-map', `0:${audioTrack.index}`);
+      if (subtitleTrack && subtitleMode === 'webvtt') args.push('-map', ocrSubtitlePath ? '1:0' : `0:${subtitleTrack.index}`);
       if (route.video === 'copy') args.push('-c:v', 'copy');
       else {
         const encoder = SAFE_ENCODERS.has(delivery?.encoder) ? delivery.encoder : CPU_ENCODER;
         // Decode remains software-only. Only the H.264 encoder is selectable.
-        args.push(...encoderVideoArgs(encoder), '-pix_fmt', 'yuv420p');
+        args.push(...encoderVideoArgs(encoder), ...independentHlsBoundaryArgs(encoder), '-pix_fmt', cudaVideoConversion || d3d11NvencDownload ? 'nv12' : 'yuv420p');
       }
       // Preserve compatible AAC-LC mono/stereo exactly. Incompatible audio is
       // downmixed for Chromium only when audio conversion is necessary.
       if (route.audio === 'copy') args.push('-c:a', 'copy');
       else args.push('-c:a', 'aac', '-ac', '2');
-      // Subtitle conversion is intentionally independent from A/V routing.
-      if (subtitleTrack) args.push('-c:s', 'webvtt');
-      const variantMap = `v:0,a:0${subtitleTrack ? ',s:0,sgroup:subs' : ''}`;
+      // Text subtitle conversion is intentionally independent from A/V routing.
+      if (subtitleTrack && subtitleMode === 'webvtt') args.push('-c:s', 'webvtt');
+      const variantMap = `v:0,a:0${subtitleTrack && subtitleMode === 'webvtt' ? ',s:0,sgroup:subs' : ''}`;
       // Keep init.mp4 relative, but run FFmpeg inside this protected generation
       // directory: the HLS muxer resolves its fMP4 init filename from cwd.
       // Publish complete playlists and CMAF artifacts by rename. They remain
       // private until FFmpeg exits successfully and the complete VOD graph is
       // structurally validated.
-      args.push('-f', 'hls', '-hls_time', '6', '-hls_list_size', '0', '-hls_flags', 'temp_file', '-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', 'init.mp4', '-hls_segment_filename', path.join(outputDir, 'segment_%v_%05d.m4s'), '-master_pl_name', 'master.m3u8', '-var_stream_map', variantMap);
+      // Independently decodable two-second fragments make shared seek recovery
+      // bounded without claiming independence for a video-copy route whose
+      // source GOP cadence is outside our control.
+      const hlsFlags = route.video === 'transcode' ? 'temp_file+independent_segments' : 'temp_file';
+      args.push('-f', 'hls', '-hls_time', String(HLS_SEGMENT_SECONDS), '-hls_list_size', '0', '-hls_flags', hlsFlags, '-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', 'init.mp4', '-hls_segment_filename', path.join(outputDir, 'segment_%v_%05d.m4s'), '-master_pl_name', 'master.m3u8', '-var_stream_map', variantMap);
       args.push(path.join(outputDir, 'media_%v.m3u8'));
       let child;
       try {
@@ -597,6 +760,29 @@ function encoderProfile(encoder) {
   return encoder === CPU_ENCODER ? 'selected-cmaf-x264-v1' : `selected-cmaf-${encoder}-v1`;
 }
 
+function createFfmpegHardwareDecodeProbe({ command = resolveMediaCommand('ffmpeg'), spawnProcess = spawn, timeoutMs = 10_000 } = {}) {
+  return (encoder, inputPath, videoTrack, backend = null) => new Promise((resolve) => {
+    const decoderArgs = hardwareDecodeArgs(encoder, backend);
+    if (!decoderArgs || typeof inputPath !== 'string' || !Number.isSafeInteger(videoTrack?.index) || videoTrack.index < 0) return resolve(false);
+    let child;
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      resolve(value);
+    };
+    try {
+      const completeNvencChain = backend === D3D11VA_NVENC_NV12_BACKEND && encoder === 'h264_nvenc';
+      child = spawnProcess(command, ['-v', 'error', ...decoderArgs, '-i', inputPath, '-map', `0:${videoTrack.index}`, '-frames:v', '1', '-an', ...(completeNvencChain ? ['-vf', 'hwdownload,format=p010le,format=nv12', '-c:v', 'h264_nvenc', '-pix_fmt', 'nv12'] : []), '-f', 'null', '-'], { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch { finish(false); return; }
+    const timeout = setTimeout(() => { try { child.kill(); } catch {} finish(false); }, timeoutMs);
+    child.once('error', () => finish(false));
+    for (const stream of [child.stdout, child.stderr]) stream.on('error', () => finish(false));
+    child.once('close', (code) => finish(code === 0));
+  });
+}
+
 function createFfmpegEncoderProbe({ command = resolveMediaCommand('ffmpeg'), spawnProcess = spawn, timeoutMs = 10_000 } = {}) {
   const run = (args, options = {}) => new Promise((resolve, reject) => {
     let child;
@@ -633,11 +819,13 @@ function createFfmpegEncoderProbe({ command = resolveMediaCommand('ffmpeg'), spa
 }
 
 class EncoderManager {
-  constructor({ probe = createFfmpegEncoderProbe(), forceCpu = process.env[FORCE_CPU_ENCODER_ENV] === '1' } = {}) {
+  constructor({ probe = createFfmpegEncoderProbe(), hardwareDecodeProbe = createFfmpegHardwareDecodeProbe(), forceCpu = process.env[FORCE_CPU_ENCODER_ENV] === '1' } = {}) {
     this.probe = probe;
+    this.hardwareDecodeProbe = hardwareDecodeProbe;
     this.forceCpu = forceCpu;
     this.quarantined = new Set();
     this.resolved = null;
+    this.hardwareDecodeResults = new Map();
   }
   async resolve() {
     if (this.resolved) return this.resolved;
@@ -647,6 +835,14 @@ class EncoderManager {
       try { if (await this.probe(encoder)) return (this.resolved = { encoder }); } catch {}
     }
     return (this.resolved = { encoder: CPU_ENCODER });
+  }
+  async resolveHardwareDecode(encoder, inputPath, videoTrack, backend = null) {
+    if (this.forceCpu || !GPU_ENCODERS.includes(encoder) || typeof inputPath !== 'string' || !Number.isSafeInteger(videoTrack?.index)) return false;
+    const key = `${encoder}:${backend || 'default'}:${inputPath}:${videoTrack.index}`;
+    if (!this.hardwareDecodeResults.has(key)) {
+      this.hardwareDecodeResults.set(key, Promise.resolve(this.hardwareDecodeProbe(encoder, inputPath, videoTrack, backend)).then((result) => result === true, () => false));
+    }
+    return this.hardwareDecodeResults.get(key);
   }
   quarantine(encoder) {
     if (!GPU_ENCODERS.includes(encoder)) return;
@@ -1083,29 +1279,39 @@ function deliveryRoute(media, selection) {
   // are incompatible by design, never optimistic.
   const videoCopy = video.codec === 'h264' && video.pixFmt === 'yuv420p' && video.fieldOrder === 'progressive';
   const audioCopy = audio.codec === 'aac' && audio.profile === 'LC' && (audio.channels === 1 || audio.channels === 2);
-  const videoMode = videoCopy ? 'copy' : 'transcode';
+  const subtitleSelection = normalizedSubtitleSelection(selection, media);
+  if (!subtitleSelection) return null;
+  const videoMode = hlsRendition(selection) === QHD_RENDITION ? 'transcode' : videoCopy ? 'copy' : 'transcode';
   const audioMode = audioCopy ? 'copy' : 'transcode';
-  const mode = videoCopy && audioCopy ? 'copy' : videoCopy ? 'audio-transcode' : audioCopy ? 'video-transcode' : 'full-transcode';
-  return { mode, video: videoMode, audio: audioMode, subtitle: selection.subtitleTrackIndex === null ? 'none' : 'webvtt', videoTrack: { index: video.index }, audioTrack: { index: audio.index } };
+  const mode = videoMode === 'copy' && audioMode === 'copy' ? 'copy' : videoMode === 'copy' ? 'audio-transcode' : audioMode === 'copy' ? 'video-transcode' : 'full-transcode';
+  // HEVC Main 10 is the only source class eligible for optional hardware decode.
+  const hardwareDecodeEligible = videoMode === 'transcode' && video.codec === 'hevc'
+    && new Set(['yuv420p10le', 'p010le', 'yuv422p10le', 'yuv444p10le']).has(video.pixFmt);
+  const subtitle = subtitleSelection.subtitleMode === 'off' ? 'none' : 'webvtt';
+  return { mode, video: videoMode, audio: audioMode, subtitle, videoTrack: { index: video.index }, audioTrack: { index: audio.index }, ...(hardwareDecodeEligible ? { hardwareDecodeEligible: true } : {}) };
 }
 
-function routingProfile(route, encoder) {
-  return `${HLS_ROUTING_VERSION}:${route.mode}:${route.video}:${route.audio}:${route.subtitle}:${route.video === 'transcode' ? encoderProfile(encoder) : 'none'}`;
+function routingProfile(route, encoder, hardwareDecode = false, hardwareDecodeBackend = null) {
+  return `${HLS_ROUTING_VERSION}:${route.mode}:${route.video}:${route.audio}:${route.subtitle}:${route.video === 'transcode' ? encoderProfile(encoder) : 'none'}:${hardwareDecode ? `hwdecode:${hardwareDecodeBackend || 'default'}` : 'swdecode'}`;
 }
 
-function hlsCacheKey(media, selection, route, encoder) {
+function hlsCacheKey(media, selection, route, encoder, hardwareDecode = false, hardwareDecodeBackend = null) {
   return crypto.createHash('sha256').update(JSON.stringify({
     contentId: media.contentId,
     audioTrackIndex: selection.audioTrackIndex,
     subtitleTrackIndex: selection.subtitleTrackIndex,
-    routing: routingProfile(route, encoder),
+    subtitleMode: selection.subtitleMode,
+    rendition: hlsRendition(selection),
+    ocrProfile: selection.subtitleMode === 'ocr-text' ? OCR_PROFILE : null,
+    routing: routingProfile(route, encoder, hardwareDecode, hardwareDecodeBackend),
     topology: HLS_TOPOLOGY_VERSION,
     subtitlePositioningVersion: selection.subtitleTrackIndex === null ? null : HLS_SUBTITLE_POSITIONING_VERSION
   })).digest('hex');
 }
 
-function cacheProfileRecord(media, selection, route, encoder) {
-  return { contentId: media.contentId, audioTrackIndex: selection.audioTrackIndex, subtitleTrackIndex: selection.subtitleTrackIndex, route: route.mode, videoMode: route.video, audioMode: route.audio, subtitleMode: route.subtitle, encoder: route.video === 'transcode' ? encoder : null, topology: HLS_TOPOLOGY_VERSION, routingVersion: HLS_ROUTING_VERSION, subtitlePositioningVersion: selection.subtitleTrackIndex === null ? null : HLS_SUBTITLE_POSITIONING_VERSION };
+function cacheProfileRecord(media, selection, route, encoder, hardwareDecode = false, hardwareDecodeBackend = null) {
+  const usesHardwareDecode = route.hardwareDecodeEligible === true && hardwareDecode === true;
+  return { contentId: media.contentId, audioTrackIndex: selection.audioTrackIndex, subtitleTrackIndex: selection.subtitleTrackIndex, subtitleSelectionMode: selection.subtitleMode, rendition: hlsRendition(selection), ocrProfile: selection.subtitleMode === 'ocr-text' ? OCR_PROFILE : null, route: route.mode, videoMode: route.video, audioMode: route.audio, subtitleMode: route.subtitle, encoder: route.video === 'transcode' ? encoder : null, hardwareDecode: usesHardwareDecode, hardwareDecodeBackend: usesHardwareDecode ? hardwareDecodeBackend || 'default' : null, topology: HLS_TOPOLOGY_VERSION, routingVersion: HLS_ROUTING_VERSION, subtitlePositioningVersion: selection.subtitleTrackIndex === null ? null : HLS_SUBTITLE_POSITIONING_VERSION };
 }
 
 function validCacheProfile(profile) {
@@ -1114,8 +1320,13 @@ function validCacheProfile(profile) {
     && Number.isSafeInteger(profile.audioTrackIndex) && profile.audioTrackIndex >= 0
     && (profile.subtitleTrackIndex === null || (Number.isSafeInteger(profile.subtitleTrackIndex) && profile.subtitleTrackIndex >= 0))
     && SAFE_ROUTE_MODES.has(profile.route) && SAFE_STREAM_MODES.has(profile.videoMode) && SAFE_STREAM_MODES.has(profile.audioMode)
+    && (SUBTITLE_MODES.has(profile.subtitleSelectionMode) || (profile.subtitleSelectionMode === undefined && profile.subtitleTrackIndex === null))
+    && (profile.rendition === undefined || profile.rendition === 'source' || profile.rendition === QHD_RENDITION)
+    && ((profile.subtitleSelectionMode === 'ocr-text' && profile.ocrProfile === OCR_PROFILE) || (profile.subtitleSelectionMode !== 'ocr-text' && (profile.ocrProfile === undefined || profile.ocrProfile === null)))
     && (profile.subtitleMode === 'none' || profile.subtitleMode === 'webvtt')
     && ((profile.videoMode === 'transcode' && SAFE_ENCODERS.has(profile.encoder)) || (profile.videoMode === 'copy' && profile.encoder === null))
+    && typeof profile.hardwareDecode === 'boolean'
+    && (profile.hardwareDecode ? (profile.hardwareDecodeBackend === 'default' || profile.hardwareDecodeBackend === D3D11VA_NVENC_NV12_BACKEND) : (profile.hardwareDecodeBackend === undefined || profile.hardwareDecodeBackend === null))
     && profile.topology === HLS_TOPOLOGY_VERSION && profile.routingVersion === HLS_ROUTING_VERSION
     // Rewritten native-positioning entries cannot safely be distinguished from
     // authored settings. A/V-only entries remain reusable across this visual
@@ -1200,12 +1411,14 @@ function createMediaServer({
   lanAddresses = () => selectLanAddresses(os.networkInterfaces()),
   ffprobeRunner = createFfprobeRunner(),
   ffmpegRunner = createFfmpegRunner(),
+  ocrRunner = createPgsOcrRunner(),
   encoderManager = new EncoderManager(),
   diagnosticLogger = console.warn,
   hlsCacheDir = resolveHlsCacheDirectory(),
   hlsCacheMaxBytes = parsePositiveWholeBytes(process.env[HLS_CACHE_MAX_BYTES_ENV], HLS_CACHE_MAX_BYTES_ENV),
   hlsReadinessTimeoutMs = HLS_READINESS_TIMEOUT_MS,
   hlsArtifactRetryTimeoutMs = HLS_ARTIFACT_RETRY_TIMEOUT_MS,
+  sseHeartbeatMs = SSE_HEARTBEAT_MS,
   sessionMode = process.env.REPRODUCTOR_MANAGED_LOCAL_SESSION === '1' ? 'managed-local' : 'shared'
 } = {}) {
   if (!['shared', 'managed-local'].includes(sessionMode)) {
@@ -1219,6 +1432,9 @@ function createMediaServer({
   }
   if (!Number.isSafeInteger(hlsArtifactRetryTimeoutMs) || hlsArtifactRetryTimeoutMs <= 0) {
     throw new RangeError('hlsArtifactRetryTimeoutMs must be a positive whole number of milliseconds');
+  }
+  if (!Number.isSafeInteger(sseHeartbeatMs) || sseHeartbeatMs <= 0) {
+    throw new RangeError('sseHeartbeatMs must be a positive whole number of milliseconds');
   }
   if (hlsCacheMaxBytes !== null && (!Number.isSafeInteger(hlsCacheMaxBytes) || hlsCacheMaxBytes <= 0)) {
     throw new RangeError(`${HLS_CACHE_MAX_BYTES_ENV} must be a positive whole number of bytes`);
@@ -1235,6 +1451,8 @@ function createMediaServer({
   // deliberately treated as unavailable; this server never clears cache roots.
   const cacheDirectory = hlsCacheDir && cacheOwnerIsValid(hlsCacheDir) ? hlsCacheDir : null;
   const hlsArtifacts = new Map();
+  const ocrRoot = path.join(cacheDirectory || storageDir, 'ocr');
+  const ocrJobs = new Map();
   // Foreground artifacts remain keyed by media ID. The speculative plan has
   // separate ownership so cancelling/replanning it can never tear down the
   // currently attached HLS source.
@@ -1262,14 +1480,15 @@ function createMediaServer({
   // Room state exposes only the active position. Keep the remaining checkpoints
   // private and bind them to immutable content bytes, never playlist indexes.
   const savedPositionsByContentId = new Map();
-  let state = { mediaId: null, playing: false, position: 0, trackSelection: { audioTrackIndex: null, subtitleTrackIndex: null }, hls: { status: 'idle' }, sequence: 0, updatedAt: Date.now() };
+  let state = { mediaId: null, playing: false, position: 0, startAt: null, trackSelection: { audioTrackIndex: null, subtitleTrackIndex: null, subtitleMode: 'off' }, hls: { status: 'idle' }, sequence: 0, updatedAt: Date.now() };
 
   function savedPositionFor(mediaId) {
     const contentId = library.get(mediaId)?.contentId;
     return contentId ? savedPositionsByContentId.get(contentId) || 0 : 0;
   }
   function effectiveRoomPosition() {
-    const elapsed = state.playing ? Math.max(0, (Date.now() - state.updatedAt) / 1000) : 0;
+    const anchor = Number.isFinite(state.startAt) ? state.startAt : Date.now();
+    const elapsed = state.playing ? Math.max(0, (Date.now() - anchor) / 1000) : 0;
     return Math.min(MAX_POSITION_SECONDS, Math.max(0, state.position + elapsed));
   }
   function savePositionFor(mediaId, position = effectiveRoomPosition(), { allowZero = false } = {}) {
@@ -1295,6 +1514,48 @@ function createMediaServer({
     return savedPositionFor(incomingMediaId);
   }
 
+  async function ensureOcrSubtitle(media, subtitleTrackIndex, subtitleCodec) {
+    const key = crypto.createHash('sha256').update(JSON.stringify({ contentId: media.contentId, subtitleTrackIndex, profile: OCR_PROFILE })).digest('hex');
+    const directory = path.join(ocrRoot, `ocr-${key}`);
+    const output = path.join(directory, 'subtitles.srt');
+    const profile = path.join(directory, 'profile.json');
+    const valid = async () => {
+      try {
+        const record = JSON.parse(await fsp.readFile(profile, 'utf8'));
+        return record?.contentId === media.contentId && record?.subtitleTrackIndex === subtitleTrackIndex && record?.profile === OCR_PROFILE
+          && validSrt(await fsp.readFile(output, 'utf8'));
+      } catch { return false; }
+    };
+    if (await valid()) return output;
+    if (ocrJobs.has(key)) return ocrJobs.get(key);
+    const job = (async () => {
+      await fsp.mkdir(ocrRoot, { recursive: true, mode: 0o700 });
+      if (await valid()) return output;
+      const staging = path.join(ocrRoot, `.ocr-${crypto.randomBytes(12).toString('hex')}`);
+      try {
+        await fsp.mkdir(staging, { mode: 0o700 });
+        await ocrRunner(path.join(storageDir, media.diskName), staging, subtitleTrackIndex, subtitleCodec);
+        const generated = path.join(staging, 'subtitles.srt');
+        const normalizedSrt = normalizeOcrSrtCues(await fsp.readFile(generated, 'utf8'));
+        if (!validSrt(normalizedSrt)) throw new Error('Invalid OCR subtitle output');
+        await fsp.writeFile(generated, normalizedSrt, { mode: 0o600 });
+        await fsp.writeFile(path.join(staging, 'profile.json'), `${JSON.stringify({ contentId: media.contentId, subtitleTrackIndex, profile: OCR_PROFILE })}\n`, { mode: 0o600 });
+        try { await fsp.rename(staging, directory); } catch (error) {
+          if (error.code !== 'EEXIST' && error.code !== 'ENOTEMPTY') throw error;
+          await fsp.rm(staging, { recursive: true, force: true });
+          if (!(await valid())) throw new Error('OCR cache publication failed');
+        }
+        if (!(await valid())) throw new Error('OCR cache validation failed');
+        return output;
+      } catch (error) {
+        await fsp.rm(staging, { recursive: true, force: true }).catch(() => {});
+        throw error;
+      }
+    })();
+    ocrJobs.set(key, job);
+    try { return await job; } finally { ocrJobs.delete(key); }
+  }
+
   async function validateCompletedHlsOutput(directory, artifacts) {
     const initName = [...artifacts].find((name) => name.endsWith('.mp4'));
     if (!initName) return false;
@@ -1316,9 +1577,9 @@ function createMediaServer({
       : null;
   }
 
-  async function findCachedHls(media, selection, route, preferredEncoder) {
+  async function findCachedHls(media, selection, route, preferredEncoder, hardwareDecode = false, hardwareDecodeBackend = null) {
     if (!cacheDirectory) return null;
-    const exactKey = hlsCacheKey(media, selection, route, preferredEncoder);
+    const exactKey = hlsCacheKey(media, selection, route, preferredEncoder, hardwareDecode, hardwareDecodeBackend);
     const candidates = [exactKey, ...(await fsp.readdir(cacheDirectory, { withFileTypes: true }).catch(() => []))
       .filter((entry) => entry.isDirectory() && /^[a-f0-9]{64}$/.test(entry.name) && entry.name !== exactKey)
       .map((entry) => entry.name).sort()];
@@ -1328,12 +1589,17 @@ function createMediaServer({
       if (!valid) continue;
       valid = await upgradeCachedSubtitlePositioning(directory, valid);
       if (!valid) continue;
-      const expected = cacheProfileRecord(media, selection, route, preferredEncoder);
+      const expected = cacheProfileRecord(media, selection, route, preferredEncoder, hardwareDecode, hardwareDecodeBackend);
       const matchingProfile = valid.profile && valid.profile.contentId === expected.contentId
         && valid.profile.audioTrackIndex === expected.audioTrackIndex
         && valid.profile.subtitleTrackIndex === expected.subtitleTrackIndex
+        && (valid.profile.subtitleSelectionMode || (valid.profile.subtitleTrackIndex === null ? 'off' : null)) === expected.subtitleSelectionMode
+        && (valid.profile.ocrProfile ?? null) === expected.ocrProfile
+        && (valid.profile.rendition || 'source') === expected.rendition
         && valid.profile.route === expected.route && valid.profile.videoMode === expected.videoMode
         && valid.profile.audioMode === expected.audioMode && valid.profile.subtitleMode === expected.subtitleMode
+        && valid.profile.hardwareDecode === expected.hardwareDecode
+        && (valid.profile.hardwareDecodeBackend ?? null) === expected.hardwareDecodeBackend
         && valid.profile.topology === expected.topology && valid.profile.routingVersion === expected.routingVersion;
       // Subtitle placement is delivery-only: upgrade its VTT/profile above,
       // but never reject validated CMAF A/V merely for that policy revision.
@@ -1372,12 +1638,12 @@ function createMediaServer({
   }
   async function promoteHlsCache(entry) {
     if (!cacheDirectory || entry.cacheKey || entry.cancelled || entry.failure) return;
-    const key = hlsCacheKey(entry.media, entry.selection, entry.route, entry.encoder);
+    const key = hlsCacheKey(entry.media, entry.selection, entry.route, entry.encoder, entry.hardwareDecode, entry.hardwareDecodeBackend);
     const destination = path.join(cacheDirectory, key);
     const staging = path.join(cacheDirectory, `.promote-${crypto.randomBytes(12).toString('hex')}`);
     try {
       await fsp.writeFile(path.join(entry.directory, HLS_CACHE_ENTRY_MARKER), `${HLS_CACHE_OWNER_LINE}\n`, { mode: 0o600 });
-      await fsp.writeFile(path.join(entry.directory, HLS_CACHE_PROFILE_FILE), `${JSON.stringify(cacheProfileRecord(entry.media, entry.selection, entry.route, entry.encoder))}\n`, { mode: 0o600 });
+      await fsp.writeFile(path.join(entry.directory, HLS_CACHE_PROFILE_FILE), `${JSON.stringify(cacheProfileRecord(entry.media, entry.selection, entry.route, entry.encoder, entry.hardwareDecode, entry.hardwareDecodeBackend))}\n`, { mode: 0o600 });
       // The marker and safe profile record are created before validation and move; neither is served.
       const marked = await validateCompletedEntry(entry.directory);
       if (!marked || (hlsCacheMaxBytes !== null && marked.size > hlsCacheMaxBytes)) return;
@@ -1447,8 +1713,17 @@ function createMediaServer({
     const payload = `event: library\ndata: ${JSON.stringify({ media: [...library.values()].map(publicMedia) })}\n\n`;
     for (const client of clients) writeSse(client, payload);
   }
-  function updateState(next, { libraryChanged = false } = {}) {
-    state = { ...next, sequence: state.sequence + 1, updatedAt: Date.now() };
+  function broadcastHeartbeat() {
+    // A bounded public sequence confirms liveness without reflecting tokens,
+    // request data, or server diagnostics into shared guests.
+    const payload = `event: heartbeat\ndata: ${JSON.stringify({ sequence: state.sequence })}\n\n`;
+    for (const client of clients) writeSse(client, payload);
+  }
+  const heartbeatTimer = setInterval(broadcastHeartbeat, sseHeartbeatMs);
+  heartbeatTimer.unref?.();
+  function updateState(next, { libraryChanged = false, scheduledStart = false } = {}) {
+    const updatedAt = Date.now();
+    state = { ...next, sequence: state.sequence + 1, updatedAt, startAt: scheduledStart ? updatedAt + SHARED_PLAYBACK_START_LEAD_MS : next.playing ? next.startAt : null };
     if (libraryChanged) broadcastLibrary();
     broadcastState();
     queueForegroundPlanning();
@@ -1457,7 +1732,7 @@ function createMediaServer({
   }
   function setOneAheadStatus(mediaId, status, selection = state.trackSelection) {
     const current = state.oneAhead;
-    const next = { status, mediaId, audioTrackIndex: selection.audioTrackIndex, subtitleTrackIndex: selection.subtitleTrackIndex };
+    const next = { status, mediaId, audioTrackIndex: selection.audioTrackIndex, subtitleTrackIndex: selection.subtitleTrackIndex, subtitleMode: selection.subtitleMode, ...(selection.rendition === QHD_RENDITION ? { rendition: QHD_RENDITION } : {}) };
     if (JSON.stringify(current || null) === JSON.stringify(next)) return;
     updateState({ ...state, oneAhead: next });
   }
@@ -1521,6 +1796,8 @@ function createMediaServer({
     return selection
       && selection.audioTrackIndex === entry.selection.audioTrackIndex
       && selection.subtitleTrackIndex === entry.selection.subtitleTrackIndex
+      && selection.subtitleMode === entry.selection.subtitleMode
+      && hlsRendition(selection) === hlsRendition(entry.selection)
       ? entry
       : null;
   }
@@ -1572,7 +1849,9 @@ function createMediaServer({
     }
     const plan = state.oneAhead;
     if (plan?.mediaId === next.id && plan.audioTrackIndex === resolvedSelection.audioTrackIndex
-      && plan.subtitleTrackIndex === resolvedSelection.subtitleTrackIndex) return;
+      && plan.subtitleTrackIndex === resolvedSelection.subtitleTrackIndex
+      && plan.subtitleMode === resolvedSelection.subtitleMode
+      && hlsRendition(plan) === hlsRendition(resolvedSelection)) return;
     // Reuse the protected route admission path with an internal HEAD sink. It
     // preserves the same token-free validation, cache, cancellation, and stale
     // generation guards as an external speculative request, without relying on
@@ -1585,16 +1864,16 @@ function createMediaServer({
     void cleanupBarrier.then(admit).catch(() => {});
   }
   function resetRoomState() {
-    return { mediaId: null, playing: false, position: 0, trackSelection: { audioTrackIndex: null, subtitleTrackIndex: null }, hls: { status: 'idle' } };
+    return { mediaId: null, playing: false, position: 0, trackSelection: { audioTrackIndex: null, subtitleTrackIndex: null, subtitleMode: 'off' }, hls: { status: 'idle' } };
   }
   function hlsLifecycle(entry, status, reason) {
-    const lifecycle = { status, mediaId: entry.mediaId, audioTrackIndex: entry.selection.audioTrackIndex, subtitleTrackIndex: entry.selection.subtitleTrackIndex, selectionId: entry.selectionId, route: entry.route.mode, videoMode: entry.route.video, audioMode: entry.route.audio, subtitleMode: entry.route.subtitle, cacheHit: Boolean(entry.cached) };
+    const lifecycle = { status, mediaId: entry.mediaId, audioTrackIndex: entry.selection.audioTrackIndex, subtitleTrackIndex: entry.selection.subtitleTrackIndex, subtitleSelectionMode: entry.selection.subtitleMode, ...(entry.selection.rendition === QHD_RENDITION ? { rendition: QHD_RENDITION } : {}), selectionId: entry.selectionId, route: entry.route.mode, videoMode: entry.route.video, audioMode: entry.route.audio, subtitleMode: entry.route.subtitle, cacheHit: Boolean(entry.cached) };
     // Only normalized numeric progress crosses the room boundary. Never expose
     // FFmpeg output, paths, commands, tokens, or host/driver details.
     if (status === 'preparing' && entry.progress) lifecycle.progress = entry.progress;
     if (entry.route.video === 'transcode') lifecycle.selectedEncoder = entry.encoder;
     if (entry.fallbackFrom) lifecycle.fallbackFrom = entry.fallbackFrom;
-    if (entry.selection.subtitleTrackIndex !== null) lifecycle.subtitleStatus = entry.subtitleStatus || 'pending';
+    if (['text', 'ocr-text'].includes(entry.selection.subtitleMode)) lifecycle.subtitleStatus = entry.subtitleStatus || 'pending';
     if (reason && SAFE_HLS_FAILURE_REASONS.has(reason)) lifecycle.reason = reason;
     return lifecycle;
   }
@@ -1602,7 +1881,9 @@ function createMediaServer({
     return state.mediaId === entry.mediaId
       && hlsArtifacts.get(entry.mediaId) === entry
       && state.trackSelection.audioTrackIndex === entry.selection.audioTrackIndex
-      && state.trackSelection.subtitleTrackIndex === entry.selection.subtitleTrackIndex;
+      && state.trackSelection.subtitleTrackIndex === entry.selection.subtitleTrackIndex
+      && state.trackSelection.subtitleMode === entry.selection.subtitleMode
+      && hlsRendition(state.trackSelection) === hlsRendition(entry.selection);
   }
   function updateHlsLifecycle(entry, status, reason) {
     // A replaced selection may finish or fail later. It must never overwrite
@@ -1611,7 +1892,7 @@ function createMediaServer({
     updateState({ ...state, hls: hlsLifecycle(entry, status, reason) });
   }
   function oneAheadLifecycle(entry, status) {
-    const lifecycle = { status, mediaId: entry.mediaId, audioTrackIndex: entry.selection.audioTrackIndex, subtitleTrackIndex: entry.selection.subtitleTrackIndex };
+    const lifecycle = { status, mediaId: entry.mediaId, audioTrackIndex: entry.selection.audioTrackIndex, subtitleTrackIndex: entry.selection.subtitleTrackIndex, ...(entry.selection.rendition === QHD_RENDITION ? { rendition: QHD_RENDITION } : {}) };
     // A next-card preparation claim is valid only after a runner has been
     // invoked. Cache hits skip that state and are admitted directly as ready.
     if (status === 'preparing' && entry.runnerStarted && entry.progress) lifecycle.progress = entry.progress;
@@ -1656,7 +1937,9 @@ function createMediaServer({
     if (status === 'preparing' && state.oneAhead?.status === 'preparing'
       && state.oneAhead.mediaId === entry.mediaId
       && state.oneAhead.audioTrackIndex === entry.selection.audioTrackIndex
-      && state.oneAhead.subtitleTrackIndex === entry.selection.subtitleTrackIndex) {
+      && state.oneAhead.subtitleTrackIndex === entry.selection.subtitleTrackIndex
+      && state.oneAhead.subtitleMode === entry.selection.subtitleMode
+      && hlsRendition(state.oneAhead) === hlsRendition(entry.selection)) {
       // Progress belongs to the list card, never foreground playback. Publish
       // only a changed bounded percent (or a later bounded timing sample), so
       // observers can render a durable status without polling/play toggles.
@@ -1716,6 +1999,9 @@ function createMediaServer({
       // writing the owned directory. Wait for it as well before root cleanup.
       await Promise.allSettled(artifacts.flatMap((artifact) => [artifact.running || artifact.promise, artifact.readiness]).filter(Boolean));
       for (const artifact of artifacts) if (artifact.cacheKey) pinnedCacheKeys.delete(artifact.cacheKey);
+      // OCR admission precedes HLS entry creation. Wait for its atomic staging
+      // write to settle before deleting this server-owned root on shutdown.
+      if (!preserved.size) await Promise.allSettled([...ocrJobs.values()]);
       // A queued authoritative one-ahead admission may be crossing an async
       // filesystem boundary when replacement/close cancels it. Retry removal
       // of this owned temporary root rather than letting that benign race make
@@ -1790,7 +2076,7 @@ function createMediaServer({
       library.clear();
       stagedMedia.clear();
       for (const media of replacement) library.set(media.id, media);
-      updateState({ mediaId: replacement[0].id, playing: false, position, trackSelection: { audioTrackIndex: null, subtitleTrackIndex: null }, hls: { status: 'idle' } }, { libraryChanged: true });
+      updateState({ mediaId: replacement[0].id, playing: false, position, trackSelection: { audioTrackIndex: null, subtitleTrackIndex: null, subtitleMode: 'off' }, hls: { status: 'idle' } }, { libraryChanged: true });
       await cleanup;
       await Promise.all(obsolete.map(removeMedia));
       sendJson(res, 200, { media: [...library.values()].map(publicMedia), state: roomState() });
@@ -1946,18 +2232,20 @@ function createMediaServer({
     const audioTrack = media.tracks.audio.find((track) => track.index === selection.audioTrackIndex);
     const subtitleTrack = selection.subtitleTrackIndex === null
       ? null
-      : media.tracks.subtitles.find((track) => track.index === selection.subtitleTrackIndex && TEXT_SUBTITLE_CODECS.has(track.codec));
+      : media.tracks.subtitles.find((track) => track.index === selection.subtitleTrackIndex && trackSupportsSubtitleMode(track, selection.subtitleMode));
     const route = deliveryRoute(media, selection);
-    if (!audioTrack || !route) return null;
-    const delivery = { videoTrack: route.videoTrack, audioTrack, subtitleTrack: subtitleTrack || null, route };
+    if (!audioTrack || !route || (selection.subtitleMode !== 'off' && !subtitleTrack)) return null;
+    const delivery = { videoTrack: route.videoTrack, audioTrack, subtitleTrack: subtitleTrack || null, route, rendition: hlsRendition(selection) };
     if (Number.isFinite(media.duration) && media.duration > 0) delivery.duration = media.duration;
     return delivery;
   }
   function selectedTracks(media, selection) {
-    if (!media || media.tracks?.status !== 'available') return false;
+    if (!media || media.tracks?.status !== 'available' || (selection?.rendition !== undefined && !SAFE_HLS_RENDITIONS.has(selection.rendition))) return false;
     if (selection.audioTrackIndex !== null && !media.tracks.audio.some((track) => track.index === selection.audioTrackIndex)) return false;
-    if (selection.subtitleTrackIndex === null) return true;
-    return media.tracks.subtitles.some((track) => track.index === selection.subtitleTrackIndex && TEXT_SUBTITLE_CODECS.has(track.codec));
+    const subtitleSelection = normalizedSubtitleSelection(selection, media);
+    if (!subtitleSelection) return false;
+    if (subtitleSelection.subtitleTrackIndex === null) return true;
+    return media.tracks.subtitles.some((track) => track.index === subtitleSelection.subtitleTrackIndex && trackSupportsSubtitleMode(track, subtitleSelection.subtitleMode));
   }
   function admitCompletedSessionHls(media, selection, isCurrentIntent = () => true) {
     // A ready session artifact can outlive foreground ownership while an exact
@@ -1975,17 +2263,25 @@ function createMediaServer({
     if (!delivery || !isCurrentIntent()) return null;
     try {
       const resolvedEncoder = delivery.route.video === 'transcode' ? await encoderManager.resolve() : { encoder: null };
+      // RTX validation established D3D11VA download plus NVENC as the OCR
+      // path for HEVC Main 10; other subtitle routes retain their existing
+      // decoder behavior.
+      const hardwareDecodeBackend = selection.subtitleMode === 'ocr-text' && resolvedEncoder.encoder === 'h264_nvenc'
+        ? D3D11VA_NVENC_NV12_BACKEND : null;
+      const hardwareDecode = delivery.route.hardwareDecodeEligible && resolvedEncoder.encoder
+        ? await encoderManager.resolveHardwareDecode(resolvedEncoder.encoder, path.join(storageDir, media.diskName), delivery.videoTrack, hardwareDecodeBackend)
+        : false;
       if (!isCurrentIntent()) return null;
-      const cacheHit = await findCachedHls(media, selection, delivery.route, resolvedEncoder.encoder || CPU_ENCODER);
+      const cacheHit = await findCachedHls(media, selection, delivery.route, resolvedEncoder.encoder || CPU_ENCODER, hardwareDecode, hardwareDecodeBackend);
       // Cache validation crosses several filesystem awaits. Do not install an
       // entry unless this exact navigation intent is still authoritative.
       if (!cacheHit || !isCurrentIntent()) return null;
       const entry = {
         mediaId: media.id, media, selectionId: crypto.randomBytes(12).toString('base64url'),
         directory: cacheHit.directory, selection, delivery, route: delivery.route,
-        encoder: cacheHit.encoder ?? resolvedEncoder.encoder, fallbackFrom: null,
+        encoder: cacheHit.encoder ?? resolvedEncoder.encoder, hardwareDecode: cacheHit.profile?.hardwareDecode ?? hardwareDecode, hardwareDecodeBackend: cacheHit.profile?.hardwareDecodeBackend ?? (hardwareDecode ? hardwareDecodeBackend || 'default' : null), fallbackFrom: null,
         running: null, readiness: null, subtitleReadiness: null,
-        subtitleStatus: selection.subtitleTrackIndex === null ? null : 'ready',
+        subtitleStatus: ['text', 'ocr-text'].includes(selection.subtitleMode) ? 'ready' : null,
         subtitleArtifacts: new Set(), playlistCache: new Map(), cancel: null,
         cancelled: false, finished: true, failure: null, cleanup: null,
         manifestArtifacts: cacheHit.artifacts, ready: true, progress: null,
@@ -2019,7 +2315,7 @@ function createMediaServer({
       && immediateNext?.id === mediaId) || deferredSpeculative;
     const selection = foreground ? state.trackSelection
       : deferredSpeculative ? deferred.selection : resolveSemanticTrackSelection(currentMedia, media, state.trackSelection);
-    const delivery = hlsDelivery(media, selection);
+    let delivery = hlsDelivery(media, selection);
     if (!media || !delivery || (!foreground && !speculative)) return send(res, 503, 'HLS unavailable');
     let artifact = hlsArtifacts.get(mediaId);
     // HLS GET/HEAD is strictly read-only. It may wait for an already queued
@@ -2071,13 +2367,28 @@ function createMediaServer({
     if (!artifact) {
       if (!internalAdmission) return send(res, 503, 'HLS unavailable');
       try {
+      if (selection.subtitleMode === 'ocr-text') {
+        try { delivery = { ...delivery, ocrSubtitlePath: await ensureOcrSubtitle(media, selection.subtitleTrackIndex, delivery.subtitleTrack?.codec) }; } catch (error) {
+          const stderrTail = sanitizeFfmpegDiagnostic(error?.ocrStderrTail || '').slice(-MAX_FFMPEG_DIAGNOSTIC_TAIL_BYTES) || '<empty>';
+          try { diagnosticLogger(`OCR failure media=${mediaId} subtitleTrackIndex=${selection.subtitleTrackIndex} stderr=${stderrTail}`); } catch {}
+          return send(res, 503, 'HLS unavailable');
+        }
+      }
       const route = delivery.route;
       // Copy and audio-only conversions never touch GPU detection. Capability
       // probing is meaningful only when this route must encode video.
       const resolvedEncoder = route.video === 'transcode' ? await encoderManager.resolve() : { encoder: null };
-      const cacheHit = await findCachedHls(media, selection, route, resolvedEncoder.encoder || CPU_ENCODER);
+      // RTX validation established D3D11VA download plus NVENC as the OCR
+      // path for HEVC Main 10; other subtitle routes retain their existing
+      // decoder behavior.
+      const hardwareDecodeBackend = selection.subtitleMode === 'ocr-text' && resolvedEncoder.encoder === 'h264_nvenc'
+        ? D3D11VA_NVENC_NV12_BACKEND : null;
+      const hardwareDecode = route.hardwareDecodeEligible && resolvedEncoder.encoder
+        ? await encoderManager.resolveHardwareDecode(resolvedEncoder.encoder, path.join(storageDir, media.diskName), delivery.videoTrack, hardwareDecodeBackend)
+        : false;
+      const cacheHit = await findCachedHls(media, selection, route, resolvedEncoder.encoder || CPU_ENCODER, hardwareDecode, hardwareDecodeBackend);
       const directory = cacheHit?.directory || path.join(hlsRoot, crypto.randomBytes(18).toString('hex'));
-      const entry = { mediaId, media, selectionId: crypto.randomBytes(12).toString('base64url'), directory, selection, delivery, route, encoder: cacheHit?.encoder ?? resolvedEncoder.encoder, fallbackFrom: null, running: null, readiness: null, subtitleReadiness: null, subtitleStatus: selection.subtitleTrackIndex === null ? null : 'pending', subtitleArtifacts: new Set(), playlistCache: new Map(), cancel: null, cancelled: false, finished: false, failure: null, cleanup: null, manifestArtifacts: new Set(), ready: false, progress: null, startedAt: null, runnerStarted: false, oneAheadProvenance: false, hlsArtifactRetryTimeoutMs, cacheKey: cacheHit?.key || null, cached: Boolean(cacheHit) };
+      const entry = { mediaId, media, selectionId: crypto.randomBytes(12).toString('base64url'), directory, selection, delivery, route, encoder: cacheHit?.encoder ?? resolvedEncoder.encoder, hardwareDecode: cacheHit?.profile?.hardwareDecode ?? hardwareDecode, hardwareDecodeBackend: cacheHit?.profile?.hardwareDecodeBackend ?? (hardwareDecode ? hardwareDecodeBackend || 'default' : null), fallbackFrom: null, running: null, readiness: null, subtitleReadiness: null, subtitleStatus: ['text', 'ocr-text'].includes(selection.subtitleMode) ? 'pending' : null, subtitleArtifacts: new Set(), playlistCache: new Map(), cancel: null, cancelled: false, finished: false, failure: null, cleanup: null, manifestArtifacts: new Set(), ready: false, progress: null, startedAt: null, runnerStarted: false, oneAheadProvenance: false, hlsArtifactRetryTimeoutMs, cacheKey: cacheHit?.key || null, cached: Boolean(cacheHit) };
       hlsArtifacts.set(mediaId, entry);
       if (speculative) {
         oneAheadArtifact = entry;
@@ -2090,7 +2401,7 @@ function createMediaServer({
         entry.manifestArtifacts = cacheHit.artifacts;
         entry.ready = true;
         entry.finished = true;
-        entry.subtitleStatus = selection.subtitleTrackIndex === null ? null : 'ready';
+        entry.subtitleStatus = ['text', 'ocr-text'].includes(selection.subtitleMode) ? 'ready' : null;
         if (speculative) updateOneAheadLifecycle(entry, 'ready');
         else {
           updateHlsLifecycle(entry, 'preparing');
@@ -2106,7 +2417,7 @@ function createMediaServer({
           if (oneAheadArtifact === entry) updateOneAheadLifecycle(entry, 'preparing');
           else updateHlsLifecycle(entry, 'preparing');
         };
-        const run = (encoder) => ffmpegRunner(path.join(storageDir, media.diskName), entry.directory, { ...delivery, ...(encoder ? { encoder } : {}), onProgress });
+        const run = (encoder) => ffmpegRunner(path.join(storageDir, media.diskName), entry.directory, { ...delivery, ...(encoder ? { encoder } : {}), hardwareDecode: encoder === entry.encoder ? entry.hardwareDecode : false, hardwareDecodeBackend: encoder === entry.encoder ? entry.hardwareDecodeBackend : null, onProgress });
         entry.startedAt = Date.now();
         // Mark admission before invocation: an injected/fast runner may emit
         // its first bounded progress synchronously from inside `run`.
@@ -2116,6 +2427,9 @@ function createMediaServer({
         entry.running = Promise.resolve(running).catch(async (error) => {
           if (!GPU_ENCODERS.includes(entry.encoder) || entry.cancelled || hlsArtifacts.get(mediaId) !== entry) throw error;
           const failedEncoder = entry.encoder;
+          // CUDA PGS composition is optional. If its filter graph is rejected,
+          // retain the proven software-overlay plus NVENC route before treating
+          // the GPU encoder itself as failed.
           // A failed GPU attempt must not leave partial artifacts for the CPU
           // retry. Replacement, cancellation, and shutdown forbid fallback.
           await fsp.rm(entry.directory, { recursive: true, force: true });
@@ -2123,8 +2437,11 @@ function createMediaServer({
           entry.directory = path.join(hlsRoot, crypto.randomBytes(18).toString('hex'));
           await fsp.mkdir(entry.directory, { recursive: true, mode: 0o700 });
           if (entry.cancelled || hlsArtifacts.get(mediaId) !== entry) throw error;
+          const stderrTail = sanitizeFfmpegDiagnostic(error?.ffmpegStderrTail || '').slice(-MAX_FFMPEG_DIAGNOSTIC_TAIL_BYTES) || '<empty>';
+          try { diagnosticLogger(`FFmpeg GPU encoder fallback media=${mediaId} encoder=${failedEncoder} hardwareDecode=${entry.hardwareDecode} stderr=${stderrTail}`); } catch {}
           entry.fallbackFrom = failedEncoder;
           entry.encoder = CPU_ENCODER;
+          entry.hardwareDecode = false;
           entry.runnerStarted = true;
           running = run(CPU_ENCODER);
           entry.cancel = typeof running?.cancel === 'function' ? () => running.cancel() : null;
@@ -2146,7 +2463,7 @@ function createMediaServer({
           entry.finished = true;
           if (entry.cancelled || hlsArtifacts.get(mediaId) !== entry) throw new Error('HLS generation cancelled');
           await fsp.writeFile(path.join(entry.directory, HLS_CACHE_ENTRY_MARKER), `${HLS_CACHE_OWNER_LINE}\n`, { mode: 0o600 });
-          await fsp.writeFile(path.join(entry.directory, HLS_CACHE_PROFILE_FILE), `${JSON.stringify(cacheProfileRecord(entry.media, entry.selection, entry.route, entry.encoder))}\n`, { mode: 0o600 });
+          await fsp.writeFile(path.join(entry.directory, HLS_CACHE_PROFILE_FILE), `${JSON.stringify(cacheProfileRecord(entry.media, entry.selection, entry.route, entry.encoder, entry.hardwareDecode, entry.hardwareDecodeBackend))}\n`, { mode: 0o600 });
           const completed = await validateCompletedEntry(entry.directory);
           if (!completed) {
             const error = new Error('FFmpeg did not produce a complete HLS VOD');
@@ -2154,7 +2471,7 @@ function createMediaServer({
             throw error;
           }
           entry.manifestArtifacts = completed.artifacts;
-          entry.subtitleStatus = selection.subtitleTrackIndex === null ? null : 'ready';
+          entry.subtitleStatus = ['text', 'ocr-text'].includes(selection.subtitleMode) ? 'ready' : null;
           await promoteHlsCache(entry);
           if (entry.cancelled || hlsArtifacts.get(mediaId) !== entry) throw new Error('HLS generation cancelled');
           entry.ready = true;
@@ -2191,11 +2508,15 @@ function createMediaServer({
     if (hlsArtifacts.get(mediaId) !== artifact
       || artifact.selection.audioTrackIndex !== selection.audioTrackIndex
       || artifact.selection.subtitleTrackIndex !== selection.subtitleTrackIndex
+      || artifact.selection.subtitleMode !== selection.subtitleMode
+      || hlsRendition(artifact.selection) !== hlsRendition(selection)
       || (foreground
         ? state.mediaId !== mediaId
         : !(oneAheadArtifact === artifact || (state.oneAhead?.mediaId === mediaId
           && state.oneAhead.audioTrackIndex === artifact.selection.audioTrackIndex
-          && state.oneAhead.subtitleTrackIndex === artifact.selection.subtitleTrackIndex)))) return send(res, 503, 'HLS unavailable');
+          && state.oneAhead.subtitleTrackIndex === artifact.selection.subtitleTrackIndex
+          && state.oneAhead.subtitleMode === artifact.selection.subtitleMode
+          && hlsRendition(state.oneAhead) === hlsRendition(artifact.selection))))) return send(res, 503, 'HLS unavailable');
     if (!isSafeHlsArtifactName(artifactName)) return send(res, 404, 'Not Found');
     const filePath = path.join(artifact.directory, artifactName);
     if (!filePath.startsWith(artifact.directory + path.sep)) return send(res, 404, 'Not Found');
@@ -2203,7 +2524,7 @@ function createMediaServer({
       const isPlaylist = artifactName.endsWith('.m3u8');
       const contentType = isPlaylist ? 'application/vnd.apple.mpegurl' : artifactName.endsWith('.mp4') ? 'video/mp4' : artifactName.endsWith('.m4s') ? 'video/iso.segment' : artifactName.endsWith('.vtt') ? 'text/vtt; charset=utf-8' : 'application/octet-stream';
       if (artifactName === 'subtitles.vtt') {
-        if (artifact.selection.subtitleTrackIndex === null) return send(res, 404, 'Not Found');
+        if (!['text', 'ocr-text'].includes(artifact.selection.subtitleMode)) return send(res, 404, 'Not Found');
         const body = Buffer.from(await aggregateSelectedSubtitleWebVtt(artifact));
         res.writeHead(200, { 'Content-Type': contentType, 'Content-Length': body.length, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
         return req.method === 'HEAD' ? res.end() : res.end(body);
@@ -2233,7 +2554,7 @@ function createMediaServer({
         // publication as an A/V startup dependency.
         const deliveredManifest = artifactName === 'master.m3u8' && artifact.subtitleStatus === 'pending'
           ? hlsMasterWithoutPendingSubtitles(manifest)
-          : artifactName === 'master.m3u8' && artifact.selection.subtitleTrackIndex !== null
+          : artifactName === 'master.m3u8' && ['text', 'ocr-text'].includes(artifact.selection.subtitleMode)
             ? selectedSubtitleRenditionMetadata(manifest)
             : manifest;
         const body = Buffer.from(tokenizeHlsManifest(deliveredManifest, token));
@@ -2271,6 +2592,7 @@ function createMediaServer({
       const isCurrentNavigation = () => commandNavigationGeneration === navigationGeneration;
       const supersededResponse = () => sendJson(res, 200, { state: roomState() });
       const next = { ...state };
+      let scheduledStart = false;
       let incomingResumePosition;
       if (body.resume !== undefined) {
         const destination = body.type === 'select' && typeof body.mediaId === 'string'
@@ -2328,7 +2650,9 @@ function createMediaServer({
           const matchingOneAhead = oneAheadArtifact && oneAheadArtifact.mediaId === body.mediaId
             && resolvedSelection
             && oneAheadArtifact.selection.audioTrackIndex === resolvedSelection.audioTrackIndex
-            && oneAheadArtifact.selection.subtitleTrackIndex === resolvedSelection.subtitleTrackIndex;
+            && oneAheadArtifact.selection.subtitleTrackIndex === resolvedSelection.subtitleTrackIndex
+            && oneAheadArtifact.selection.subtitleMode === resolvedSelection.subtitleMode
+            && hlsRendition(oneAheadArtifact.selection) === hlsRendition(resolvedSelection);
           if (matchingOneAhead && !oneAheadArtifact.ready) {
             // A partial target is informational only. Leave the ready foreground
             // and both content-bound checkpoints untouched; the browser reports
@@ -2351,7 +2675,7 @@ function createMediaServer({
           // blindly carrying global stream indexes. An unresolved target stays
           // navigable and asks for a choice; a resolvable one starts as soon as
           // obsolete worker cancellation has been requested.
-              next.trackSelection = resolvedSelection || { audioTrackIndex: null, subtitleTrackIndex: null };
+              next.trackSelection = resolvedSelection || { audioTrackIndex: null, subtitleTrackIndex: null, subtitleMode: 'off' };
               next.hls = { status: 'idle' };
             }
             delete next.oneAhead;
@@ -2359,12 +2683,19 @@ function createMediaServer({
         }
       } else if (body.type === 'selectTracks') {
         if (!hostAuthority(req)) throw Object.assign(new Error('Only the localhost host may select embedded tracks'), { statusCode: 403 });
-        const selection = { audioTrackIndex: body.audioTrackIndex, subtitleTrackIndex: body.subtitleTrackIndex === undefined ? null : body.subtitleTrackIndex };
-        if (!Number.isSafeInteger(selection.audioTrackIndex) || selection.audioTrackIndex < 0 || (selection.subtitleTrackIndex !== null && (!Number.isSafeInteger(selection.subtitleTrackIndex) || selection.subtitleTrackIndex < 0)) || !selectedTracks(library.get(state.mediaId), selection)) {
+        const selectedMedia = library.get(state.mediaId);
+        const requestedSubtitleTrackIndex = body.subtitleTrackIndex === undefined ? null : body.subtitleTrackIndex;
+        const inferredSubtitle = requestedSubtitleTrackIndex === null
+          ? { subtitleTrackIndex: null, subtitleMode: 'off' }
+          : { subtitleTrackIndex: requestedSubtitleTrackIndex, subtitleMode: body.subtitleMode || subtitleModeForTrack(selectedMedia?.tracks?.subtitles?.find((track) => track.index === requestedSubtitleTrackIndex)) };
+        const selection = { audioTrackIndex: body.audioTrackIndex, ...inferredSubtitle, ...(body.rendition === QHD_RENDITION ? { rendition: QHD_RENDITION } : {}) };
+        if ((body.rendition !== undefined && !SAFE_HLS_RENDITIONS.has(body.rendition)) || !Number.isSafeInteger(selection.audioTrackIndex) || selection.audioTrackIndex < 0 || (selection.subtitleTrackIndex !== null && (!Number.isSafeInteger(selection.subtitleTrackIndex) || selection.subtitleTrackIndex < 0)) || !selectedTracks(selectedMedia, selection)) {
           throw Object.assign(new Error('Invalid embedded track selection'), { statusCode: 422 });
         }
         invalidatesHls = selection.audioTrackIndex !== state.trackSelection.audioTrackIndex
-          || selection.subtitleTrackIndex !== state.trackSelection.subtitleTrackIndex;
+          || selection.subtitleTrackIndex !== state.trackSelection.subtitleTrackIndex
+          || selection.subtitleMode !== state.trackSelection.subtitleMode
+          || hlsRendition(selection) !== hlsRendition(state.trackSelection);
         // Track application replaces the source for this same immutable content.
         // A pre-metadata client can only report the element's default zero; do
         // not let that placeholder replace an existing content checkpoint.
@@ -2399,11 +2730,13 @@ function createMediaServer({
         // Never carry global FFprobe indexes across episodes: ambiguous or
         // metadata-free matches require a new host choice instead of guessing.
         next.trackSelection = resolveSemanticTrackSelection(library.get(state.mediaId), items[index], state.trackSelection)
-          || { audioTrackIndex: null, subtitleTrackIndex: null };
+          || { audioTrackIndex: null, subtitleTrackIndex: null, subtitleMode: 'off' };
         next.hls = { status: 'idle' }; delete next.oneAhead;
         if (oneAheadArtifact && oneAheadArtifact.mediaId === next.mediaId
           && oneAheadArtifact.selection.audioTrackIndex === next.trackSelection.audioTrackIndex
-          && oneAheadArtifact.selection.subtitleTrackIndex === next.trackSelection.subtitleTrackIndex) {
+          && oneAheadArtifact.selection.subtitleTrackIndex === next.trackSelection.subtitleTrackIndex
+          && oneAheadArtifact.selection.subtitleMode === next.trackSelection.subtitleMode
+          && hlsRendition(oneAheadArtifact.selection) === hlsRendition(next.trackSelection)) {
           promotedOneAhead = oneAheadArtifact;
           promotedOneAhead.oneAheadProvenance = true;
           oneAheadArtifact = null;
@@ -2461,6 +2794,8 @@ function createMediaServer({
         if (admittedCacheEntry) next.hls = hlsLifecycle(admittedCacheEntry, 'ready');
       }
       if (!isCurrentNavigation()) return supersededResponse();
+      if (body.type === 'play' || (body.type === 'seek' && state.playing) || (invalidatesHls && next.playing)) scheduledStart = true;
+      if (!next.playing) next.startAt = null;
       if (body.type === 'play' || body.type === 'pause' || body.type === 'seek') {
         savePositionFor(next.mediaId, next.position, { allowZero: body.type === 'seek' && body.position === 0 });
       }
@@ -2473,7 +2808,7 @@ function createMediaServer({
         });
       }
       if (!isCurrentNavigation()) return supersededResponse();
-      const room = updateState(next);
+      const room = updateState(next, { scheduledStart });
       sendJson(res, 200, { state: room });
     } catch (error) {
       sendJson(res, error.statusCode || 400, { error: error.statusCode ? error.message : 'Invalid room command' });
@@ -2549,7 +2884,12 @@ function createMediaServer({
   let closePromise;
   async function cleanup() {
     await clearHlsArtifacts();
-    await fsp.rm(storageDir, { recursive: true, force: true });
+    // An OCR admission can begin between the first ownership snapshot and a
+    // concurrent shutdown. Drain that microtask, then cancel/settle it before
+    // deleting the server-owned storage root.
+    await new Promise((resolve) => setImmediate(resolve));
+    await clearHlsArtifacts();
+    await fsp.rm(storageDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 10 });
   }
   function closeServer() {
     if (!server.listening) return Promise.resolve();
@@ -2558,6 +2898,7 @@ function createMediaServer({
   function close() {
     if (!closePromise) {
       closePromise = (async () => {
+        clearInterval(heartbeatTimer);
         for (const client of clients) client.destroy();
         clients.clear();
         server.closeAllConnections?.();
@@ -2605,4 +2946,4 @@ if (require.main === module) {
   app.server.on('error', (error) => { console.error(error.message); process.exitCode = 1; void shutdown(); });
 }
 
-module.exports = { CPU_ENCODER, ENCODER_ORDER, EncoderManager, createFfmpegEncoderProbe, createFfmpegRunner, createFfprobeRunner, createMediaServer, deriveHlsVodJobTimeoutMs, isHostRequest, isLoopbackRemoteAddress, normalizeConversionProgress, normalizeMediaTracks, parseRange, parseUploadLimit, resolveMediaCommand, resolveRuntimeMediaDirectory, selectLanAddresses, transformGeneratedWebVttCues, UPLOAD_PROTOCOL };
+module.exports = { CPU_ENCODER, ENCODER_ORDER, EncoderManager, cacheProfileRecord, createPgsOcrRunner, createFfmpegEncoderProbe, hlsCacheKey, normalizeOcrSrtCues, validSrt, createFfmpegHardwareDecodeProbe, createFfmpegRunner, createFfprobeRunner, createMediaServer, deriveHlsVodJobTimeoutMs, isHostRequest, isLoopbackRemoteAddress, normalizeConversionProgress, normalizeMediaTracks, parseRange, parseUploadLimit, resolveMediaCommand, resolveRuntimeMediaDirectory, selectLanAddresses, transformGeneratedWebVttCues, UPLOAD_PROTOCOL };
