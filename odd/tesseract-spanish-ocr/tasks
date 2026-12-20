@@ -1,0 +1,6 @@
+# Tesseract Spanish OCR tasks
+
+- T1 pending — pin portable package, model, DLLs, licenses and hashes.
+- T2 pending — replace nOCR and isolate legacy OCR cache.
+- T3 pending — build and manually validate OCR quality and HLS/GPU delivery.
+- T4 pending — remove burn-in selection and reject the retired server mode.

@@ -1,0 +1,4 @@
+# QHD HLS compatibility tasks
+
+- T1 pending — implement explicit 2560x1440 compatibility rendition with isolated cache identity.
+- T2 pending — verify contracts and validate on the RTX/tablet.

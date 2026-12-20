@@ -2,21 +2,21 @@
 
 [Español](selected-track-playback.es.md) · [Quick start](../README.md)
 
-Use this guide when you need embedded MKV audio or text subtitles. The README covers the normal path; this page explains the compatibility, conversion, cache, and navigation behavior behind it.
+Use this guide when you need embedded MKV audio or subtitles, including OCR-to-text for supported image tracks. The README covers the normal path; this page explains compatibility, conversion, cache, QHD, and navigation behavior.
 
 ## Choose tracks
 
 | Mode | Who chooses | Result |
 | --- | --- | --- |
 | Local `start.cmd` | The local viewer, after **Use local embedded tracks** | A token-protected loopback-only, non-shareable session. Direct raw playback remains the default. |
-| Shared `LAN.cmd` | The localhost host in **Embedded tracks** | One authoritative audio/text-subtitle choice; guests see it read-only. |
+| Shared `LAN.cmd` | The localhost host in **Embedded tracks** | One authoritative audio/subtitle choice; guests see it read-only. |
 
 Until a choice is applied, protected raw playback remains available. Applying or changing a choice reloads the selected source and resumes as closely as browser metadata allows; it is not a seamless track switch.
 
 ## Preparation and compatibility
 
 1. The server inspects embedded tracks.
-2. It builds one muxed CMAF/fMP4 HLS VOD for the selected audio and optional text subtitle.
+2. It builds one muxed CMAF/fMP4 HLS VOD for the selected audio and optional text or OCR-to-text subtitle.
 3. It waits for FFmpeg to finish and validates every manifest reference, artifact, and `#EXT-X-ENDLIST` before playback starts.
 4. It promotes a valid completed rendition to the persistent cache when available.
 
@@ -28,11 +28,15 @@ Compatible H.264 8-bit progressive `yuv420p` video and AAC-LC mono/stereo audio 
 
 When video conversion is required, FFmpeg checks NVENC, then QSV, then AMF; it uses the first working encoder or `libx264`. Copy and audio-only routes do not probe a GPU. A GPU encode failure retries once with fresh `libx264` output and quarantines the failed backend for the rest of that process only after a successful retry. Set `REPRODUCTOR_FORCE_CPU_ENCODER=1` for deterministic CPU troubleshooting. Decoding remains software-only.
 
-### Text subtitles
+### Subtitles
 
-Selectable text subtitle codecs are ASS/SSA, SRT/SubRip, WebVTT, MOV text, text, and TTML. Image/bitmap subtitles are unavailable.
+Selectable text subtitle codecs are ASS/SSA, SRT/SubRip, WebVTT, MOV text, text, and TTML. PGS and DVD image subtitles offer an explicit OCR-to-text choice: the source is converted to a reviewable external subtitle rendition, never burned into video. Other image/bitmap formats remain unavailable.
 
-Text conversion is independent: it never forces audio/video conversion. The player renders selected subtitles from a complete protected aggregate WebVTT document, rather than native or hls.js segmented TextTrack events. This keeps cue timing, late cues, and safe italic rendering stable across segment boundaries. The overlay is centered and ranges from 10% to 90% of the video width, so longer cues have room before wrapping. In fullscreen it uses the full 90% width, preserving authored line breaks while avoiding extra automatic wraps.
+Text and OCR subtitle conversion are independent: they never force audio/video conversion. The player renders selected subtitles from a complete protected aggregate WebVTT document, rather than native or hls.js segmented TextTrack events. This keeps cue timing, late cues, and safe italic rendering stable across segment boundaries. The overlay is centered and ranges from 10% to 90% of the video width, so longer cues have room before wrapping. In fullscreen it uses the full 90% width, preserving authored line breaks while avoiding extra automatic wraps.
+
+## QHD compatibility
+
+Selected-track playback can create one QHD (1440p) compatibility rendition when the original 4K path is not practical for a client. This is a separately identified rendition, so it does not reuse or overwrite a cache entry for another topology.
 
 ## Cache and privacy
 

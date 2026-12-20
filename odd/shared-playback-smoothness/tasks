@@ -1,0 +1,8 @@
+# Shared playback smoothness tasks
+
+- T1 done — scheduled remote play and resilient drift correction.
+- T2 done — two-second independently decodable HLS boundaries.
+- T3 done — preserve keyboard accessibility while restoring shortcuts after pointer seek.
+- T4 done — RC14 manual LAN validation passed.
+- T5 done — preserve local time on remote pause/play and converge only through subtitle-safe rate.
+- T6 done — restore fullscreen touch gestures without blocking the native playback dock.

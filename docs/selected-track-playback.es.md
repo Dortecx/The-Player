@@ -2,21 +2,21 @@
 
 [English](selected-track-playback.md) · [Inicio rápido](../README.es.md)
 
-Usá esta guía cuando necesites audio o subtítulos de texto internos de un MKV. El README explica el camino normal; esta página detalla compatibilidad, conversión, caché y navegación.
+Usá esta guía cuando necesites audio o subtítulos internos de un MKV, incluido OCR a texto para pistas de imagen compatibles. El README explica el camino normal; esta página detalla compatibilidad, conversión, caché, QHD y navegación.
 
 ## Elegir pistas
 
 | Modo | Quién elige | Resultado |
 | --- | --- | --- |
 | `start.cmd` local | La persona usuaria local, después de **Usar pistas internas locales** | Una sesión protegida con token, solo por loopback y no compartible. La reproducción cruda directa sigue siendo la predeterminada. |
-| `LAN.cmd` compartido | El host localhost en **Pistas internas** | Una elección autoritativa de audio/subtítulo de texto; las personas invitadas la ven en solo lectura. |
+| `LAN.cmd` compartido | El host localhost en **Pistas internas** | Una elección autoritativa de audio/subtítulo; las personas invitadas la ven en solo lectura. |
 
 Hasta aplicar una elección, la reproducción cruda protegida sigue disponible. Aplicar o cambiar una elección recarga la fuente seleccionada y reanuda lo más cerca posible según los metadatos del navegador; no es un cambio de pista sin cortes.
 
 ## Preparación y compatibilidad
 
 1. El servidor inspecciona las pistas internas.
-2. Genera un VOD HLS CMAF/fMP4 multiplexado para el audio y subtítulo de texto opcional elegidos.
+2. Genera un VOD HLS CMAF/fMP4 multiplexado para el audio y subtítulo de texto u OCR a texto opcional elegidos.
 3. Espera a que FFmpeg termine y valida cada referencia del manifiesto, artefacto y `#EXT-X-ENDLIST` antes de iniciar la reproducción.
 4. Promueve una versión completa válida a la caché persistente cuando está disponible.
 
@@ -28,11 +28,15 @@ Primero se remultiplexan video H.264 `yuv420p` progresivo de 8 bits y audio AAC-
 
 Cuando hace falta convertir video, FFmpeg prueba NVENC, luego QSV y luego AMF; usa el primer codificador funcional o `libx264`. Las rutas de copia o de solo audio no prueban GPU. Un fallo de GPU reintenta una vez con salida nueva de `libx264` y pone en cuarentena ese backend durante el resto del proceso solo después de un reintento exitoso. Usá `REPRODUCTOR_FORCE_CPU_ENCODER=1` para diagnóstico determinista por CPU. La decodificación sigue siendo solo por software.
 
-### Subtítulos de texto
+### Subtítulos
 
-Los códecs de subtítulos de texto seleccionables son ASS/SSA, SRT/SubRip, WebVTT, MOV text, text y TTML. Los subtítulos de imagen/mapa de bits no están disponibles.
+Los códecs de subtítulos de texto seleccionables son ASS/SSA, SRT/SubRip, WebVTT, MOV text, text y TTML. Los subtítulos de imagen PGS y DVD ofrecen una elección explícita de OCR a texto: la fuente se convierte en una versión externa revisable, nunca se quema en el video. Los demás formatos de imagen/mapa de bits siguen sin estar disponibles.
 
-La conversión de texto es independiente: nunca obliga a convertir audio/video. El reproductor muestra los subtítulos elegidos desde un documento WebVTT agregado, completo y protegido, en lugar de eventos TextTrack segmentados de hls.js o nativos. Esto mantiene estable el tiempo de las cues, las cues tardías y las cursivas seguras entre límites de segmentos. La superposición queda centrada y abarca del 10% al 90% del ancho del video, para dar espacio a cues largas antes de partirlas. En pantalla completa usa el 90% completo, preservando los saltos escritos y evitando saltos automáticos extra.
+La conversión de texto y OCR es independiente: nunca obliga a convertir audio/video. El reproductor muestra los subtítulos elegidos desde un documento WebVTT agregado, completo y protegido, en lugar de eventos TextTrack segmentados de hls.js o nativos. Esto mantiene estable el tiempo de las cues, las cues tardías y las cursivas seguras entre límites de segmentos. La superposición queda centrada y abarca del 10% al 90% del ancho del video, para dar espacio a cues largas antes de partirlas. En pantalla completa usa el 90% completo, preservando los saltos escritos y evitando saltos automáticos extra.
+
+## Compatibilidad QHD
+
+La reproducción con pistas elegidas puede crear una versión de compatibilidad QHD (1440p) cuando la ruta 4K original no es práctica para un cliente. Es una versión identificada por separado, por lo que no reutiliza ni sobrescribe una entrada de caché de otra topología.
 
 ## Caché y privacidad
 

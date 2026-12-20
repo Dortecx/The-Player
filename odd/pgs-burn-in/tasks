@@ -1,0 +1,11 @@
+# PGS burn-in subtitle delivery
+
+Source task document: `odd/tasks/pgs-burn-in.md`.
+
+T1 done — server-side selected-PGS burn-in HLS route.
+T2 done — browser distinction and communication.
+T3 pending — automated and real portable validation.
+T4 done — retain GPU H.264 encoding while using software decode for PGS burn-in.
+T5–T9 done — CUDA overlay experiments; RTX logs proved the standard runtime cannot compose this PGS track on CUDA.
+T10 blocked — Jellyfin-FFmpeg Windows build lacks a verified PGS graphics adapter.
+T11 in progress — integrated, opt-in Spanish PGS OCR to reusable text rendition.
