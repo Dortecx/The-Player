@@ -176,7 +176,9 @@ test('portable RC builds use an unsuffixed first candidate, numbered later candi
   assert.match(script, /\[System\.IO\.File\]::Delete\(\$candidate\.FullName\)/);
   assert.match(script, /if \(Test-Path -LiteralPath \$archivePath\) \{\s*throw "Refusing to overwrite existing portable ZIP: \$archivePath"/);
   assert.match(script, /Remove-SupersededPortableReleaseCandidates -RepoRoot \$repoRoot -Version \$package\.version/);
-  assert.doesNotMatch(script, /\$OutputDirectory/);
+  assert.match(script, /\[string\]\$OutputDirectory/);
+  assert.match(script, /\$outputRoot = if \(\[string\]::IsNullOrWhiteSpace\(\$OutputDirectory\)\)/);
+  assert.match(script, /-OutputDirectory \$OutputDirectory -RcNumber \$RcNumber/);
 });
 
 test('start launcher remains an untokenized direct local player while enabling opt-in managed tracks', () => {

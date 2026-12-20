@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet('Official', 'RC')][string]$BuildChannel = 'Official',
+    [string]$OutputDirectory,
     [ValidateRange(0, 2147483647)][int]$RcNumber = 0,
     [ValidateSet(115, 180, 600, 900, 1800)][int]$FfmpegDownloadTimeoutSeconds = 115
 )
@@ -585,6 +586,7 @@ function Get-PortableReleaseLayout {
         [Parameter(Mandatory = $true)][string]$RepoRoot,
         [Parameter(Mandatory = $true)][string]$Version,
         [Parameter(Mandatory = $true)][ValidateSet('Official', 'RC')][string]$BuildChannel,
+        [string]$OutputDirectory,
         [Parameter(Mandatory = $true)][int]$RcNumber
     )
 
@@ -601,10 +603,15 @@ function Get-PortableReleaseLayout {
         "The-Player-$Version-windows"
     }
     $outputDirectoryName = if ($BuildChannel -eq 'RC') { 'portable-win-rc' } else { 'portable-win' }
+    $outputRoot = if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
+        Join-Path $RepoRoot $outputDirectoryName
+    } else {
+        [System.IO.Path]::GetFullPath($OutputDirectory)
+    }
     return [pscustomobject]@{
         ReleaseName = $releaseName
-        OutputRoot = Join-Path $RepoRoot $outputDirectoryName
-        ArchivePath = Join-Path (Join-Path $RepoRoot $outputDirectoryName) "$releaseName.zip"
+        OutputRoot = $outputRoot
+        ArchivePath = Join-Path $outputRoot "$releaseName.zip"
     }
 }
 
@@ -845,7 +852,7 @@ if (-not $isWindowsPlatform) {
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $packageJsonPath = Join-Path $repoRoot "package.json"
 $package = Get-Content -LiteralPath $packageJsonPath -Raw | ConvertFrom-Json
-$releaseLayout = Get-PortableReleaseLayout -RepoRoot $repoRoot -Version $package.version -BuildChannel $BuildChannel -RcNumber $RcNumber
+$releaseLayout = Get-PortableReleaseLayout -RepoRoot $repoRoot -Version $package.version -BuildChannel $BuildChannel -OutputDirectory $OutputDirectory -RcNumber $RcNumber
 $releaseName = $releaseLayout.ReleaseName
 $outputRoot = $releaseLayout.OutputRoot
 $archivePath = $releaseLayout.ArchivePath
